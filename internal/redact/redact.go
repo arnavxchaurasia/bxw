@@ -21,6 +21,9 @@ var (
 	// Google API key (AIza...)
 	reGoogleAPIKey = regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35,40}\b`)
 
+	// OpenAI / Anthropic / Stripe / npm / HuggingFace tokens
+	reProviderAPIKey = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{20,}|rk_live_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,})\b`)
+
 	// Bearer token in headers or text
 	reBearer = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9\-_=]{16,})\b`)
 
@@ -88,6 +91,7 @@ func Redact(text string) string {
 	text = reAWSAccessKey.ReplaceAllString(text, maskReplacement)
 	text = reSlackToken.ReplaceAllString(text, maskReplacement)
 	text = reGoogleAPIKey.ReplaceAllString(text, maskReplacement)
+	text = reProviderAPIKey.ReplaceAllString(text, maskReplacement)
 	text = reJWT.ReplaceAllString(text, maskReplacement)
 
 	// 4. Bearer tokens
@@ -196,11 +200,13 @@ func redactValue(v any) any {
 func isSensitiveKey(k string) bool {
 	switch k {
 	case "password", "passwd", "pwd", "secret", "token", "auth", "authorization",
-		"apikey", "api_key", "accesstoken", "access_token", "refreshtoken",
-		"refresh_token", "privatekey", "private_key", "clientsecret", "client_secret",
+		"apikey", "api_key", "api-key", "x-api-key", "x-auth-token",
+		"accesstoken", "access_token", "access-token", "refreshtoken",
+		"refresh_token", "refresh-token", "privatekey", "private_key", "private-key",
+		"clientsecret", "client_secret", "client-secret", "set-cookie",
 		"jwt", "session", "sessionid", "session_id", "sid", "cookie", "credentials":
 		return true
 	default:
-		return strings.Contains(k, "password") || strings.Contains(k, "secret") || strings.Contains(k, "token") || strings.Contains(k, "auth") || strings.Contains(k, "api_key")
+		return strings.Contains(k, "password") || strings.Contains(k, "secret") || strings.Contains(k, "token") || strings.Contains(k, "auth") || strings.Contains(k, "api_key") || strings.Contains(k, "api-key") || strings.Contains(k, "cookie")
 	}
 }

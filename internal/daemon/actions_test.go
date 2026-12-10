@@ -14,12 +14,15 @@ import (
 	"github.com/chromedp/cdproto/cdp"
 
 	"bxw/internal/browser"
+	"bxw/internal/osport"
+	"bxw/internal/perms"
 )
 
 func TestActionsLiveEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping live browser action test in short mode")
 	}
+	t.Setenv("BXW_ALLOW_LOCALHOST", "1")
 
 	bs := browser.Installed()
 	if len(bs) == 0 {
@@ -49,6 +52,8 @@ func runLiveActionsOnBrowser(t *testing.T, targetBrowser browser.Browser) {
 		w.Write(testHTML)
 	}))
 	defer ts.Close()
+	_ = perms.Default().Grant(ts.URL, perms.CapFormSubmit, perms.ScopeSession, 0)
+	defer func() { _ = perms.Default().Revoke(ts.URL, perms.CapFormSubmit) }()
 
 	d := &Daemon{
 		br:        targetBrowser,
@@ -59,6 +64,7 @@ func runLiveActionsOnBrowser(t *testing.T, targetBrowser browser.Browser) {
 	}
 
 	// 1. Launch headless agent browser pointed at test server
+	d.teardownBrowser(osport.Current())
 	if err := d.launch(true, ts.URL, false); err != nil {
 		t.Fatalf("launch headless %s: %v", targetBrowser.Name, err)
 	}
@@ -99,15 +105,15 @@ func runLiveActionsOnBrowser(t *testing.T, targetBrowser browser.Browser) {
 		t.Fatal("expected at least 1 tab open")
 	}
 
+	if _, navErr := d.gotoURL(tabID, ts.URL, 10*time.Second); navErr != nil {
+		t.Fatalf("goto %s: %v", ts.URL, navErr)
+	}
+	if _, err := d.wait(tabID, waitCond{Load: true}, 10*time.Second); err != nil {
+		t.Fatalf("wait load on %s: %v", tabID, err)
+	}
 	// Wait for test server page to load completely before taking initial snapshot
 	if _, err := d.wait(tabID, waitCond{Selector: "input#username"}, 10*time.Second); err != nil {
-		// If initial launch stayed on about:blank or was delayed, navigate explicitly
-		if _, navErr := d.gotoURL(tabID, ts.URL, 10*time.Second); navErr != nil {
-			t.Fatalf("goto %s: %v", ts.URL, navErr)
-		}
-		if _, err := d.wait(tabID, waitCond{Selector: "input#username"}, 10*time.Second); err != nil {
-			t.Fatalf("wait for input#username on %s: %v", tabID, err)
-		}
+		t.Fatalf("wait for input#username on %s: %v", tabID, err)
 	}
 
 	// 3. Take snapshot

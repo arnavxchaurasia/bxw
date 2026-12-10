@@ -6,5 +6,13 @@
 npm/*/bin/*.exe
 
 bxw.exe~
+*.exe~
+bxw_*.exe
 *.exe
+
+# Generated Windows resource objects (produced by scripts/gen_winres.go)
+*.syso
+
+# Stray OS shortcuts
+*.lnk
 

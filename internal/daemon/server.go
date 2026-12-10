@@ -25,24 +25,32 @@ import (
 	"bxw/internal/config"
 	"bxw/internal/contextmgr"
 	"bxw/internal/exit"
+	"bxw/internal/history"
 	"bxw/internal/osport"
 	"bxw/internal/perms"
 	"bxw/internal/redact"
+	"bxw/internal/safety"
 )
 
 // Daemon manages the browser connection and handles client requests.
 type Daemon struct {
-	br       browser.Browser
-	mu       sync.Mutex
-	launchMu sync.Mutex
-	cdpPort  int
-	agentPID int
-	headless bool
-	stop     chan struct{}
-	since    time.Time
+	br            browser.Browser
+	mu            sync.Mutex
+	launchMu      sync.Mutex
+	cdpPort       int
+	agentPID      int
+	headless      bool
+	profileDir    string
+	lastPromptAt  time.Time
+	lastPromptURL string
+	actionTimes   []time.Time
+	stop          chan struct{}
+	since         time.Time
 
-	sessions  map[string]*tabSession
-	profileOf map[cdp.BrowserContextID]string
+	sessions    map[string]*tabSession
+	profileOf   map[cdp.BrowserContextID]string
+	activeTabID string
+	recorder    *recordSession
 }
 
 // Serve runs the daemon for browserName until stopped.
@@ -100,7 +108,40 @@ func Serve(browserName string) int {
 // profile, so neither is touched. The on-disk profile (logins, cookies)
 // persists — only the running process is killed.
 func (d *Daemon) teardownBrowser(p osport.Platform) {
-	profileDir := p.ProfileDir(d.br.Name)
+	d.mu.Lock()
+	profileDir := d.profileDir
+	headless := d.headless
+	sessions := make([]*tabSession, 0, len(d.sessions))
+	for _, s := range d.sessions {
+		sessions = append(sessions, s)
+	}
+	d.mu.Unlock()
+	if !headless {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		for _, s := range sessions {
+			if s != nil && s.conn != nil {
+				SetTabWorkingVisual(ctx, s.conn, false, "")
+			}
+		}
+		cancel()
+	}
+	for _, s := range sessions {
+		if s != nil && s.conn != nil {
+			s.conn.mu.Lock()
+			if s.conn.closeErr == nil {
+				s.conn.closeErr = fmt.Errorf("daemon stopping")
+			}
+			ws := s.conn.ws
+			s.conn.mu.Unlock()
+			if ws != nil {
+				_ = ws.CloseNow()
+			}
+		}
+	}
+	if profileDir == "" {
+		profileDir = p.ProfileDir(d.br.Name)
+	}
+	p.DismissOverlay(profileDir)
 	if n, err := p.KillByProfileDir(profileDir); err != nil {
 		log.Printf("browser teardown for %s failed: %v", d.br.Name, err)
 	} else if n > 0 {
@@ -152,6 +193,10 @@ func (d *Daemon) handle(conn net.Conn) {
 }
 
 func (d *Daemon) dispatch(req Request) Response {
+	if isReadOnlyBlocked(req) {
+		return errorResponse(exit.New(exit.Permission, "read-only mode active (BXW_READ_ONLY=1): mutating op %q is blocked", req.Op))
+	}
+
 	timeout := 30 * time.Second
 	if tStr, ok := req.Args["timeout"].(string); ok && tStr != "" {
 		if t, err := time.ParseDuration(tStr); err == nil && t > 0 {
@@ -190,6 +235,9 @@ func (d *Daemon) dispatch(req Request) Response {
 				followOverride = f
 				hasFollowOverride = true
 			}
+		}
+		if err := safety.ValidateNavigationURL(targetURL, allowLocalhostNav()); err != nil {
+			return errorResponse(err)
 		}
 		tab, err := d.open(profileRef, targetURL, timeout)
 		if err != nil {
@@ -255,6 +303,9 @@ func (d *Daemon) dispatch(req Request) Response {
 		if targetURL == "" {
 			return errorResponse(exit.New(exit.Validation, "goto requires url"))
 		}
+		if err := safety.ValidateNavigationURL(targetURL, allowLocalhostNav()); err != nil {
+			return errorResponse(err)
+		}
 		res, err := d.gotoURL(tab, targetURL, timeout)
 		if err != nil {
 			return errorResponse(err)
@@ -315,13 +366,21 @@ func (d *Daemon) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err)
 		}
-		data, _ := json.Marshal(map[string]any{"text": text})
+		payload := map[string]any{"text": text}
+		if matches := safety.DetectInjection(text); len(matches) > 0 {
+			_ = history.Log(d.br.Name, "", tab, "", "SECURITY WARNING: suspected prompt injection ("+strings.Join(matches, ", ")+")", "security")
+			payload["injection_warnings"] = matches
+			payload["text"] = fmt.Sprintf("[SECURITY WARNING: suspected prompt injection (%s)]\n%s", strings.Join(matches, ", "), text)
+		}
+		data, _ := json.Marshal(payload)
 		return Response{Data: data}
 
 	case "launch":
 		headless := false
 		realProfile := false
 		targetURL := "about:blank"
+		proxyServer := ""
+		viewport := ""
 		if req.Args != nil {
 			if h, ok := req.Args["headless"].(bool); ok {
 				headless = h
@@ -332,15 +391,31 @@ func (d *Daemon) dispatch(req Request) Response {
 			if u, ok := req.Args["url"].(string); ok && u != "" {
 				targetURL = u
 			}
+			if p, ok := req.Args["proxy_server"].(string); ok {
+				proxyServer = p
+			}
+			if v, ok := req.Args["viewport"].(string); ok {
+				viewport = v
+			}
 		}
-		if err := d.launch(headless, targetURL, realProfile); err != nil {
+		if err := safety.ValidateNavigationURL(targetURL, allowLocalhostNav()); err != nil {
+			return errorResponse(err)
+		}
+		if err := d.launchWithOptions(headless, targetURL, realProfile, proxyServer, viewport); err != nil {
 			return errorResponse(err)
 		}
 		d.mu.Lock()
 		d.headless = headless
 		port := d.cdpPort
 		d.mu.Unlock()
-		data, _ := json.Marshal(map[string]any{"port": port, "ws": fmt.Sprintf("ws://127.0.0.1:%d", port)})
+		respMap := map[string]any{"port": port, "ws": fmt.Sprintf("ws://127.0.0.1:%d", port)}
+		if !headless {
+			if deskName, ok := osport.Current().IsInteractiveDesktop(); !ok {
+				log.Printf("warning: running on isolated desktop %s; windows may not be visible", deskName)
+				respMap["warning"] = "running on isolated desktop " + deskName + "; use bxw mcp or an interactive terminal for visible windows"
+			}
+		}
+		data, _ := json.Marshal(respMap)
 		return Response{Data: data}
 
 	case "status":
@@ -372,6 +447,10 @@ func (d *Daemon) dispatch(req Request) Response {
 		snap, err := d.snapshot(tab, full, scopeRef, findQuery, budget, timeout)
 		if err != nil {
 			return errorResponse(err)
+		}
+		if matches := safety.DetectInjection(snap.Text()); len(matches) > 0 {
+			snap.InjectionWarnings = matches
+			_ = history.Log(d.br.Name, "", tab, snap.URL, "SECURITY WARNING: suspected prompt injection ("+strings.Join(matches, ", ")+")", "security")
 		}
 		data, _ := json.Marshal(snap)
 		return Response{Data: data}
@@ -406,10 +485,20 @@ func (d *Daemon) dispatch(req Request) Response {
 		sel, _ := req.Args["selector"].(string)
 		double, _ := req.Args["double"].(bool)
 		wait, _ := req.Args["wait"].(bool)
+		if dry, _ := req.Args["dry_run"].(bool); dry {
+			prev, err := d.dryRunPreview("click", tab, sel, timeout)
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(prev)
+			return Response{Data: data}
+		}
+		desc := d.snapshotRefDescriptor(tab, sel)
 		res, err := d.click(tab, sel, double, wait, timeout)
 		if err != nil {
 			return errorResponse(err)
 		}
+		d.recordStep(tab, RecordedStep{Op: "click", Selector: sel, Descriptor: desc, ExpectedURL: res.URL})
 		data, _ := json.Marshal(res)
 		return Response{Data: data}
 
@@ -447,6 +536,14 @@ func (d *Daemon) dispatch(req Request) Response {
 		} else if pStr, ok := req.Args["paths"].(string); ok {
 			_ = json.Unmarshal([]byte(pStr), &paths)
 		}
+		if dry, _ := req.Args["dry_run"].(bool); dry {
+			prev, err := d.dryRunPreview("upload", tab, sel, timeout)
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(prev)
+			return Response{Data: data}
+		}
 		res, err := d.upload(tab, sel, paths, timeout)
 		if err != nil {
 			return errorResponse(err)
@@ -460,11 +557,36 @@ func (d *Daemon) dispatch(req Request) Response {
 		if raw, ok := req.Args["pairs"].(string); ok {
 			_ = json.Unmarshal([]byte(raw), &pairs)
 		}
+		if len(pairs) == 0 {
+			if sel, _ := req.Args["selector"].(string); sel != "" {
+				val, _ := req.Args["value"].(string)
+				pairs = [][2]string{{sel, val}}
+			}
+		}
 		wait, _ := req.Args["wait"].(bool)
+		if dry, _ := req.Args["dry_run"].(bool); dry {
+			sel := ""
+			if len(pairs) > 0 {
+				sel = pairs[0][0]
+			}
+			prev, err := d.dryRunPreview("fill", tab, sel, timeout)
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(prev)
+			return Response{Data: data}
+		}
+		var desc RefDescriptor
+		var sel0 string
+		if len(pairs) > 0 {
+			sel0 = pairs[0][0]
+			desc = d.snapshotRefDescriptor(tab, sel0)
+		}
 		res, err := d.fill(tab, pairs, wait, timeout)
 		if err != nil {
 			return errorResponse(err)
 		}
+		d.recordStep(tab, RecordedStep{Op: "fill", Selector: sel0, Descriptor: desc, Pairs: pairs, ExpectedURL: res.URL})
 		data, _ := json.Marshal(res)
 		return Response{Data: data}
 
@@ -476,6 +598,7 @@ func (d *Daemon) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err)
 		}
+		d.recordStep(tab, RecordedStep{Op: "type", Value: text, ExpectedURL: res.URL})
 		data, _ := json.Marshal(res)
 		return Response{Data: data}
 
@@ -486,8 +609,36 @@ func (d *Daemon) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err)
 		}
+		d.recordStep(tab, RecordedStep{Op: "key", Value: keys, ExpectedURL: res.URL})
 		data, _ := json.Marshal(res)
 		return Response{Data: data}
+
+	case "form_inspect":
+		tab, _ := req.Args["tab"].(string)
+		model, err := d.formInspect(tab, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(model)
+		return Response{Data: data}
+
+	case "form_fill":
+		tab, _ := req.Args["tab"].(string)
+		overwrite, _ := req.Args["overwrite"].(bool)
+		dataMap := map[string]string{}
+		if raw, ok := req.Args["data"].(string); ok && raw != "" {
+			_ = json.Unmarshal([]byte(raw), &dataMap)
+		} else if m, ok := req.Args["data"].(map[string]any); ok {
+			for k, v := range m {
+				dataMap[k] = fmt.Sprint(v)
+			}
+		}
+		report, err := d.formFill(tab, dataMap, overwrite, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(report)
+		return Response{Data: out}
 
 	case "eval":
 		tab, _ := req.Args["tab"].(string)
@@ -513,7 +664,8 @@ func (d *Daemon) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err)
 		}
-		return Response{Data: pngBytes}
+		data, _ := json.Marshal(pngBytes)
+		return Response{Data: data}
 
 	case "dialog":
 		tab, _ := req.Args["tab"].(string)
@@ -709,6 +861,155 @@ func (d *Daemon) dispatch(req Request) Response {
 		})
 		return Response{Data: data}
 
+	case "assert":
+		tab, _ := req.Args["tab"].(string)
+		spec := AssertSpec{}
+		spec.Text, _ = req.Args["text"].(string)
+		spec.Selector, _ = req.Args["selector"].(string)
+		spec.URL, _ = req.Args["url"].(string)
+		spec.SnapshotPath, _ = req.Args["snapshot"].(string)
+		spec.Update, _ = req.Args["update"].(bool)
+		if cVal, ok := req.Args["count"].(float64); ok {
+			spec.Count = int(cVal)
+			spec.CountSet = true
+		} else if cInt, ok := req.Args["count"].(int); ok {
+			spec.Count = cInt
+			spec.CountSet = true
+		}
+		res, err := d.assertTab(tab, spec, 10*time.Second)
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(res)
+		if !res.Passed {
+			r := errorResponse(exit.New(exit.User, "%s", res.Failure))
+			r.Data = data
+			return r
+		}
+		return Response{Data: data}
+
+	case "record":
+		tab, _ := req.Args["tab"].(string)
+		outPath, _ := req.Args["out"].(string)
+		stopRec, _ := req.Args["stop"].(bool)
+		var outMap map[string]any
+		var err error
+		if stopRec {
+			outMap, err = d.stopRecord()
+		} else {
+			outMap, err = d.startRecord(tab, outPath)
+		}
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(outMap)
+		return Response{Data: data}
+
+	case "replay":
+		tab, _ := req.Args["tab"].(string)
+		flowPath, _ := req.Args["path"].(string)
+		flow, err := loadRecordedFlow(flowPath)
+		if err != nil {
+			return errorResponse(err)
+		}
+		res, err := d.replayFlow(tab, flow)
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(res)
+		return Response{Data: data}
+
+	case "extract":
+		tab, _ := req.Args["tab"].(string)
+		ref, _ := req.Args["ref"].(string)
+		mode, _ := req.Args["mode"].(string)
+		limit := 0
+		if lVal, ok := req.Args["limit"].(float64); ok {
+			limit = int(lVal)
+		} else if lInt, ok := req.Args["limit"].(int); ok {
+			limit = lInt
+		}
+		res, err := d.extract(tab, ref, mode, limit, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(res)
+		return Response{Data: data}
+
+	case "macro":
+		action, _ := req.Args["action"].(string)
+		name, _ := req.Args["name"].(string)
+		switch action {
+		case "list":
+			names, err := ListMacros()
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(map[string]any{"macros": names})
+			return Response{Data: data}
+		case "save":
+			flowPath, _ := req.Args["path"].(string)
+			flow, err := loadRecordedFlow(flowPath)
+			if err != nil {
+				return errorResponse(err)
+			}
+			savedPath, err := SaveMacro(name, flow)
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(map[string]any{"name": name, "path": savedPath})
+			return Response{Data: data}
+		case "run":
+			tab, _ := req.Args["tab"].(string)
+			flow, err := LoadMacro(name)
+			if err != nil {
+				return errorResponse(err)
+			}
+			vars := map[string]string{}
+			if vm, ok := req.Args["vars"].(map[string]any); ok {
+				for k, v := range vm {
+					vars[k] = fmt.Sprint(v)
+				}
+			}
+			flow = SubstituteMacroVars(flow, vars)
+			res, err := d.replayFlow(tab, flow)
+			if err != nil {
+				return errorResponse(err)
+			}
+			data, _ := json.Marshal(res)
+			return Response{Data: data}
+		default:
+			return errorResponse(exit.New(exit.Validation, "macro action must be list, save, or run"))
+		}
+
+	case "attention":
+		reason, _ := req.Args["reason"].(string)
+		title, _ := req.Args["title"].(string)
+		urgent := true
+		if u, ok := req.Args["urgent"].(bool); ok {
+			urgent = u
+		}
+		d.mu.Lock()
+		headless := d.headless
+		profileDir := d.profileDir
+		d.mu.Unlock()
+		if !headless && profileDir != "" {
+			if title == "" {
+				title = "Needs your review in " + d.br.Label
+			}
+			if reason == "" {
+				reason = "Click Show to bring browser to top, or open from taskbar."
+			}
+			osport.Current().PromptWindowOverlay(d.buildOverlayPrompt(
+				profileDir,
+				title,
+				reason,
+				urgent,
+			))
+		}
+		data, _ := json.Marshal(map[string]any{"prompted": !headless && profileDir != ""})
+		return Response{Data: data}
+
 	case "stop":
 		select {
 		case <-d.stop:
@@ -840,6 +1141,64 @@ func shortTabID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+func allowLocalhostNav() bool {
+	return os.Getenv("BXW_ALLOW_LOCALHOST") == "1"
+}
+
+func (d *Daemon) setActiveTabID(tabID string) {
+	if tabID == "" {
+		return
+	}
+	d.mu.Lock()
+	d.activeTabID = tabID
+	d.mu.Unlock()
+}
+
+func (d *Daemon) getActiveTabID() string {
+	d.mu.Lock()
+	id := d.activeTabID
+	d.mu.Unlock()
+	return id
+}
+
+func isReadOnlyBlocked(req Request) bool {
+	ro := os.Getenv("BXW_READ_ONLY") == "1" || os.Getenv("BXW_READONLY") == "1"
+	if !ro && req.Args != nil {
+		ro, _ = req.Args["read_only"].(bool)
+	}
+	if !ro {
+		return false
+	}
+	switch req.Op {
+	case "click", "fill", "type", "key", "drag", "upload", "dialog", "eval", "cdp":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *Daemon) checkRateLimit() error {
+	const maxActions = 60
+	const window = 10 * time.Second
+	now := time.Now()
+	cutoff := now.Add(-window)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kept := d.actionTimes[:0]
+	for _, t := range d.actionTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= maxActions {
+		d.actionTimes = kept
+		return exit.New(exit.Permission, "rate limit exceeded: max %d mutating actions per %s", maxActions, window)
+	}
+	d.actionTimes = append(kept, now)
+	return nil
 }
 
 func errorResponse(err error) Response {

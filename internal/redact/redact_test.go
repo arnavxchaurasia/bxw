@@ -62,6 +62,21 @@ func TestS1TableRedaction(t *testing.T) {
 			expected: "login with password=[REDACTED] and user=alice",
 		},
 		{
+			name:     "OpenAI project key",
+			input:    "OPENAI_API_KEY=" + "sk-" + "proj-abcdefghijklmnop1234567890",
+			expected: "OPENAI_API_KEY=[REDACTED]",
+		},
+		{
+			name:     "Anthropic key",
+			input:    "key=" + "sk-" + "ant-api03-abcdefghijklmnop1234567890",
+			expected: "key=[REDACTED]",
+		},
+		{
+			name:     "HuggingFace token",
+			input:    "HF=" + "hf" + "_abcdefghijklmnopqrstuvwxyz123456",
+			expected: "HF=[REDACTED]",
+		},
+		{
 			name:     "Benign text untouched",
 			input:    "Hello world, this is a normal test string with standard words and punctuation.",
 			expected: "Hello world, this is a normal test string with standard words and punctuation.",
@@ -143,5 +158,11 @@ func TestS1RedactJSON(t *testing.T) {
 	}
 	if !strings.Contains(s, "alice") || !strings.Contains(s, "normal note") || !strings.Contains(s, "benign-item") {
 		t.Errorf("benign fields corrupted in JSON: %s", s)
+	}
+
+	hdrJSON := []byte(`{"Set-Cookie":"sid=secret123","X-Api-Key":"my-header-secret","ok":"keep"}`)
+	hs := string(RedactJSON(hdrJSON))
+	if strings.Contains(hs, "secret123") || strings.Contains(hs, "my-header-secret") || !strings.Contains(hs, "keep") {
+		t.Errorf("hyphenated headers not redacted properly: %s", hs)
 	}
 }

@@ -60,6 +60,12 @@ func Call(browser, op string, args any) ([]byte, error) {
 			_ = json.Unmarshal(b, &argsMap)
 		}
 	}
+	if os.Getenv("BXW_READ_ONLY") == "1" || os.Getenv("BXW_READONLY") == "1" {
+		if argsMap == nil {
+			argsMap = make(map[string]any)
+		}
+		argsMap["read_only"] = true
+	}
 	req := Request{Op: op, Args: argsMap}
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
@@ -76,6 +82,12 @@ func Call(browser, op string, args any) ([]byte, error) {
 			code = int(exit.Upstream)
 		}
 		return nil, exit.New(exit.Class(code), "%s", resp.Error)
+	}
+	if op == "screenshot" && len(resp.Data) > 0 && resp.Data[0] == '"' {
+		var raw []byte
+		if err := json.Unmarshal(resp.Data, &raw); err == nil {
+			return raw, nil
+		}
 	}
 	return resp.Data, nil
 }

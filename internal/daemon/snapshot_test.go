@@ -77,12 +77,12 @@ func TestBuildSnapshotFiltersAndRefs(t *testing.T) {
 		t.Fatalf("expected 2 snap nodes, got %d", len(snapNodes))
 	}
 
-	// F1: buildSnapshot records a stable descriptor (role+name) per ref.
-	if descs["e1"] != (RefDescriptor{Role: "button", Name: "Submit Form"}) {
-		t.Errorf("expected descriptor e1 = {button, Submit Form}, got %+v", descs["e1"])
+	// F1/P1: buildSnapshot records a stable descriptor (role+name+identity) per ref.
+	if descs["e1"].Role != "button" || descs["e1"].Name != "Submit Form" || descs["e1"].Identity == "" {
+		t.Errorf("expected descriptor e1 = {button, Submit Form, non-empty Identity}, got %+v", descs["e1"])
 	}
-	if descs["e2"] != (RefDescriptor{Role: "textbox", Name: "Username"}) {
-		t.Errorf("expected descriptor e2 = {textbox, Username}, got %+v", descs["e2"])
+	if descs["e2"].Role != "textbox" || descs["e2"].Name != "Username" || descs["e2"].Identity == "" {
+		t.Errorf("expected descriptor e2 = {textbox, Username, non-empty Identity}, got %+v", descs["e2"])
 	}
 
 	// First node: button (from under generic)
@@ -156,6 +156,46 @@ func TestF1StableRefMatching(t *testing.T) {
 	// Ambiguity guard: an empty name is too weak to re-resolve by.
 	if _, ok := findRefByDescriptor(after, RefDescriptor{Role: "link", Name: ""}); ok {
 		t.Fatal("expected empty-name descriptor to be rejected as ambiguous")
+	}
+}
+
+// TestP1NamelessInputReResolvesByIdentity is the P1 acceptance test: the real-world
+// failure where filling a Degree box put "2023" into it because a dropdown opened above
+// it and renumbered every ref. Bare form inputs have NO accessible name, so the old
+// role+name fallback could not re-resolve them. The structural Identity key
+// (role|name|labeledAncestor|siblingIndex) must re-find a nameless input after an
+// insertion that shifts its ref, and must not confuse two sibling nameless inputs.
+func TestP1NamelessInputReResolvesByIdentity(t *testing.T) {
+	// Descriptor captured for the SECOND nameless textbox under "Education" when it was e2.
+	wantDegree := RefDescriptor{Role: "textbox", Name: "", Identity: "textbox||Education|1"}
+
+	// After opening a Month dropdown above it: 3 option nodes inserted, every ref renumbered.
+	// The nameless textboxes keep their identities; only their ref numbers changed.
+	after := []SnapNode{
+		{Ref: "e1", Role: "combobox", Name: "Month", Identity: "combobox|Month|Duration|0"},
+		{Ref: "e2", Role: "option", Name: "January", Identity: "option|January|Month|0"},
+		{Ref: "e3", Role: "option", Name: "February", Identity: "option|February|Month|1"},
+		{Ref: "e4", Role: "textbox", Name: "", Value: "B.Tech", Identity: "textbox||Education|0"},
+		{Ref: "e5", Role: "textbox", Name: "", Value: "", Identity: "textbox||Education|1"},
+	}
+
+	ref, ok := findRefByDescriptor(after, wantDegree)
+	if !ok {
+		t.Fatal("expected the nameless 'Degree' textbox to re-resolve by Identity after the insertion")
+	}
+	if ref != "e5" {
+		t.Fatalf("Degree re-resolved to the wrong ref: got %s, want e5 (a drift here is the '2023 in Degree' bug)", ref)
+	}
+
+	// It must NOT cross-match the sibling nameless textbox (Identity index 0 vs 1).
+	wantFirst := RefDescriptor{Role: "textbox", Name: "", Identity: "textbox||Education|0"}
+	if r, _ := findRefByDescriptor(after, wantFirst); r != "e4" {
+		t.Fatalf("sibling nameless textbox cross-matched: got %s, want e4", r)
+	}
+
+	// A nameless input whose identity is gone (field removed) must not match anything.
+	if r, ok := findRefByDescriptor(after, RefDescriptor{Role: "textbox", Name: "", Identity: "textbox||Education|9"}); ok {
+		t.Fatalf("expected no match for an absent identity, got %s", r)
 	}
 }
 

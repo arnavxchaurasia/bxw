@@ -3,6 +3,7 @@ package contextmgr
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -103,5 +104,48 @@ func TestF2DurableSessionStateModel(t *testing.T) {
 	}
 	if !strings.Contains(notesAfter, "clicked e5") || !strings.Contains(notesAfter, "Correction: previous input") {
 		t.Fatalf("earlier notes lost after correction:\n%s", notesAfter)
+	}
+}
+
+func TestContextMgrConcurrentAccess(t *testing.T) {
+	sessionID := fmt.Sprintf("test-concurrent-%d", time.Now().UnixNano())
+	var wg sync.WaitGroup
+	errs := make(chan error, 30)
+
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if err := SaveSession(SessionModel{
+					SessionID: sessionID,
+					Browser:   "edge",
+					ActiveTab: fmt.Sprintf("tab-%d", id),
+					URL:       fmt.Sprintf("https://example.com/%d/%d", id, j),
+				}); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := LoadSession(sessionID); err != nil {
+					errs <- err
+					return
+				}
+				if err := AppendNote(sessionID, NoteEntry{
+					Action:  "step",
+					Summary: fmt.Sprintf("worker %d iter %d", id, j),
+				}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent contextmgr error: %v", err)
+	}
+	if err := CloseoutSession(sessionID, "concurrent stress done"); err != nil {
+		t.Fatalf("CloseoutSession failed: %v", err)
 	}
 }

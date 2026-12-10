@@ -1,13 +1,20 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
 	"bxw/internal/browser"
 	"bxw/internal/daemon"
 	"bxw/internal/exit"
+	"bxw/internal/monitor"
+	"bxw/internal/osport"
 )
 
 func runSetup(args []string) error {
@@ -129,6 +136,66 @@ func inspectDoctor(browserFilter string) (string, error) {
 			daemonStatus = "running (connected)"
 		}
 		fmt.Fprintf(w, "info\t%s daemon\t%s\n", b.Label, daemonStatus)
+
+		// 7. Stale DevToolsActivePort / locked profile check
+		profDir := osport.Current().ProfileDir(b.Name)
+		if _, err := os.Stat(filepath.Join(profDir, "DevToolsActivePort")); err == nil && !daemon.Running(b.Name) && !b.Running() {
+			fmt.Fprintf(w, "WARN\t%s DevToolsActivePort\tstale port file in %s\n", b.Label, profDir)
+		}
+		if _, err := os.Stat(filepath.Join(profDir, "SingletonLock")); err == nil && !b.Running() {
+			fmt.Fprintf(w, "WARN\t%s profile lock\tstale SingletonLock in %s\n", b.Label, profDir)
+		}
+	}
+
+	// permissions.json validity
+	permPath := osport.Current().PermissionsFile()
+	if raw, err := os.ReadFile(permPath); err == nil {
+		var tmp any
+		if jErr := json.Unmarshal(raw, &tmp); jErr != nil {
+			fmt.Fprintf(w, "WARN\tpermissions.json\tinvalid JSON in %s: %v\n", permPath, jErr)
+		} else {
+			fmt.Fprintf(w, "ok\tpermissions.json\tvalid (%s)\n", permPath)
+		}
+	} else if os.IsNotExist(err) {
+		fmt.Fprintf(w, "info\tpermissions.json\tnot created yet\n")
+	}
+
+	// monitor disk usage
+	if mBytes, mCount, err := monitor.DiskUsage(); err == nil {
+		fmt.Fprintf(w, "info\tmonitor storage\t%d monitor(s), %d bytes\n", mCount, mBytes)
+	}
+
+	if runtime.GOOS == "windows" {
+		wv2OK := false
+		for _, regPath := range []string{
+			`HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
+			`HKCU\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`,
+		} {
+			if exec.Command("reg", "query", regPath).Run() == nil {
+				wv2OK = true
+				break
+			}
+		}
+		if wv2OK {
+			fmt.Fprintf(w, "ok\tWebView2 runtime\tinstalled\n")
+		} else {
+			fmt.Fprintf(w, "WARN\tWebView2 runtime\tnot detected in registry\n")
+		}
+	}
+
+	agyPath := ""
+	if lp, err := exec.LookPath("agy"); err == nil && lp != "" {
+		agyPath = lp
+	} else if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		cand := filepath.Join(local, "agy", "bin", "agy.exe")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			agyPath = cand
+		}
+	}
+	if agyPath != "" {
+		fmt.Fprintf(w, "ok\tagy CLI\t%s\n", agyPath)
+	} else {
+		fmt.Fprintf(w, "info\tagy CLI\tnot found (overlay prompts will fall back to clipboard)\n")
 	}
 
 	if err := w.Flush(); err != nil {

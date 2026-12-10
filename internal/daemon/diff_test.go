@@ -47,6 +47,43 @@ func TestDiffSnapshots(t *testing.T) {
 	}
 }
 
+// TestP2InsertionDoesNotCausePhantomDiff is the P2 acceptance test: opening a dropdown
+// inserts option nodes and renumbers every ref after it. Under the old positional-ref
+// diff this reported dozens of phantom "~ changed" rows (the "~88 elements changed" noise)
+// and misleading value flips. With identity-aligned matching, the only real change is the
+// inserted nodes: +N, zero phantom modifications on the untouched fields.
+func TestP2InsertionDoesNotCausePhantomDiff(t *testing.T) {
+	// Baseline: a Month combobox followed by a Degree textbox (nameless, has Identity).
+	base := []SnapNode{
+		{Ref: "e1", Role: "combobox", Name: "Month", Identity: "combobox|Month|Duration|0"},
+		{Ref: "e2", Role: "textbox", Name: "", Value: "B.Tech", Identity: "textbox||Education|0"},
+	}
+
+	// Current: the Month dropdown opened — 3 option nodes inserted, so the Degree textbox
+	// renumbers from e2 to e5. Its identity and value are unchanged.
+	current := []SnapNode{
+		{Ref: "e1", Role: "combobox", Name: "Month", Identity: "combobox|Month|Duration|0"},
+		{Ref: "e2", Role: "option", Name: "January", Identity: "option|January|Month|0"},
+		{Ref: "e3", Role: "option", Name: "February", Identity: "option|February|Month|1"},
+		{Ref: "e4", Role: "option", Name: "March", Identity: "option|March|Month|2"},
+		{Ref: "e5", Role: "textbox", Name: "", Value: "B.Tech", Identity: "textbox||Education|0"},
+	}
+
+	diff, changed := DiffSnapshots(base, current)
+	if changed != 3 {
+		t.Fatalf("expected exactly 3 changes (the 3 inserted options), got %d:\n%s", changed, diff)
+	}
+	if strings.Contains(diff, "~ ") {
+		t.Fatalf("phantom modification reported for an untouched field (ref renumber leaked into the diff):\n%s", diff)
+	}
+	if strings.Contains(diff, "textbox") {
+		t.Fatalf("the unchanged Degree textbox appeared in the diff — identity alignment failed:\n%s", diff)
+	}
+	if n := strings.Count(diff, "+ "); n != 3 {
+		t.Fatalf("expected 3 additions, got %d:\n%s", n, diff)
+	}
+}
+
 func TestFilterSubtreeAndFind(t *testing.T) {
 	nodes := []SnapNode{
 		{Ref: "e1", Depth: 0, Role: "form", Name: "Login"},

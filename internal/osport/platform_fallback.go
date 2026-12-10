@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin && !linux
 
 package osport
 
@@ -10,9 +10,6 @@ import (
 	"syscall"
 )
 
-// Non-Windows builds compile but carry no browser table yet. This keeps the
-// repo cross-compilable (so CI can vet/build on Linux) while Windows is the
-// only supported target. macOS/Linux adapters land here later.
 type stubPlatform struct{}
 
 func current() Platform { return stubPlatform{} }
@@ -52,6 +49,12 @@ func (stubPlatform) CacheDir() string {
 	_ = os.MkdirAll(d, 0o755)
 	return d
 }
+
+func (stubPlatform) ScreenshotsDir() string {
+	d := filepath.Join(stubPlatform{}.DataRoot(), "screenshots")
+	_ = os.MkdirAll(d, 0o755)
+	return d
+}
 func (stubPlatform) LogsDir() string {
 	d := filepath.Join(stubPlatform{}.DataRoot(), "logs")
 	_ = os.MkdirAll(d, 0o755)
@@ -73,17 +76,15 @@ func (stubPlatform) ConfigFile() string {
 func (stubPlatform) PermissionsFile() string {
 	return filepath.Join(stubPlatform{}.DataRoot(), "permissions.json")
 }
-func (stubPlatform) Dir() string {
-	return stubPlatform{}.RunDir()
+func (stubPlatform) Dir() string { return stubPlatform{}.RunDir() }
+func (stubPlatform) SocketPath(b string) string {
+	return filepath.Join(stubPlatform{}.RunDir(), b+".sock")
 }
-func (stubPlatform) SocketPath(browser string) string {
-	return filepath.Join(stubPlatform{}.RunDir(), browser+".sock")
+func (stubPlatform) LockPath(b string) string {
+	return filepath.Join(stubPlatform{}.RunDir(), b+".lock")
 }
-func (stubPlatform) LockPath(browser string) string {
-	return filepath.Join(stubPlatform{}.RunDir(), browser+".lock")
-}
-func (stubPlatform) LogPath(browser string) string {
-	return filepath.Join(stubPlatform{}.LogsDir(), browser+".log")
+func (stubPlatform) LogPath(b string) string {
+	return filepath.Join(stubPlatform{}.LogsDir(), b+".log")
 }
 
 func (stubPlatform) Lock(path string) (func(), error) {
@@ -98,11 +99,10 @@ func (stubPlatform) Lock(path string) (func(), error) {
 		f.Close()
 		return nil, err
 	}
-	unlock := func() {
+	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
-	}
-	return unlock, nil
+	}, nil
 }
 
 func (stubPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.ReadCloser, error) {
@@ -110,7 +110,6 @@ func (stubPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.
 	if err != nil {
 		return nil, nil, err
 	}
-
 	cmd := exec.Command(self, "__daemon", "--browser", browser)
 	cmd.Stderr = logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -127,16 +126,6 @@ func (stubPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.
 	return cmd.Process, stdout, nil
 }
 
-func (stubPlatform) SpawnBrowser(exe string, args []string) error {
-	cmd := exec.Command(exe, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	_ = cmd.Process.Release()
-	return nil
-}
-
 func (stubPlatform) SpawnDetached(name string, args []string) (int, error) {
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -148,9 +137,15 @@ func (stubPlatform) SpawnDetached(name string, args []string) (int, error) {
 	return pid, nil
 }
 
-func (stubPlatform) ProcessRunning(exeName string) bool { return false }
-
-// KillByProfileDir is a best-effort no-op on non-Windows builds (which carry no
-// browser table yet). Real macOS/Linux adapters will match on the profile path
-// via the platform's process API, as the Windows adapter does.
-func (stubPlatform) KillByProfileDir(profileDir string) (int, error) { return 0, nil }
+func (stubPlatform) ProcessRunning(exeName string) bool                      { return false }
+func (stubPlatform) KillByProfileDir(profileDir string) (int, error)         { return 0, nil }
+func (stubPlatform) FocusProfileWindow(profileDir string) bool               { return false }
+func (stubPlatform) PromptWindowOverlay(req OverlayPrompt)                   {}
+func (stubPlatform) DismissOverlay(profileDir string)                        {}
+func (stubPlatform) SetOverlayActiveTab(profileDir, tabLabel, tabURL string) {}
+func (stubPlatform) SendProfileWindowToBack(profileDir string) bool          { return false }
+func (stubPlatform) TileProfileAndOverlay(profileDir string) bool            { return false }
+func (stubPlatform) SetOverlayAlwaysOnTop(profileDir string, onTop bool)     {}
+func (stubPlatform) IsInteractiveDesktop() (string, bool)                    { return "", true }
+func (stubPlatform) CopyText(s string) error                                 { return nil }
+func (stubPlatform) HideCmdWindow(cmd *exec.Cmd)                             {}

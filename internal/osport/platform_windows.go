@@ -170,6 +170,27 @@ func (p winPlatform) CacheDir() string {
 	return d
 }
 
+func (p winPlatform) ScreenshotsDir() string {
+	var candidates []string
+	if dir, err := windows.KnownFolderPath(windows.FOLDERID_Screenshots, 0); err == nil && dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "bxw"))
+	}
+	if picDir, err := windows.KnownFolderPath(windows.FOLDERID_Pictures, 0); err == nil && picDir != "" {
+		candidates = append(candidates, filepath.Join(picDir, "Screenshots", "bxw"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "Pictures", "Screenshots", "bxw"))
+	}
+	candidates = append(candidates, filepath.Join(p.DataRoot(), "screenshots"))
+
+	for _, d := range candidates {
+		if err := os.MkdirAll(d, 0o755); err == nil {
+			return d
+		}
+	}
+	return filepath.Join(p.DataRoot(), "screenshots")
+}
+
 func (p winPlatform) LogsDir() string {
 	d := filepath.Join(p.DataRoot(), "logs")
 	_ = os.MkdirAll(d, 0o755)

@@ -12,26 +12,34 @@ import (
 
 // SnapNode represents one node in an accessibility snapshot, labeled with an e-ref.
 type SnapNode struct {
-	Ref   string   `json:"ref"`
-	Depth int      `json:"depth"`
-	Role  string   `json:"role"`
-	Name  string   `json:"name,omitempty"`
-	Value string   `json:"value,omitempty"`
-	Props []string `json:"props,omitempty"`
+	Ref      string   `json:"ref"`
+	Depth    int      `json:"depth"`
+	Role     string   `json:"role"`
+	Name     string   `json:"name,omitempty"`
+	Value    string   `json:"value,omitempty"`
+	Props    []string `json:"props,omitempty"`
+	Identity string   `json:"identity,omitempty"`
 }
 
-// RefDescriptor is the stable identity of a ref (role + accessible name). F1 uses
-// it to re-resolve a ref after a benign re-render recreates the underlying DOM node,
+// RefDescriptor is the stable identity of a ref (role + accessible name + structural identity).
+// It re-resolves a ref after a benign re-render or DOM insertion above the node,
 // so an agent's eN keeps pointing at the same logical element across snapshots.
 type RefDescriptor struct {
-	Role string `json:"role"`
-	Name string `json:"name"`
+	Role     string `json:"role"`
+	Name     string `json:"name"`
+	Identity string `json:"identity,omitempty"`
 }
 
-// findRefByDescriptor returns the ref of the first node matching want's role+name.
-// First-match semantics (like Playwright locators). A descriptor with an empty name
-// is too ambiguous to re-resolve by, so callers skip the fallback in that case.
+// findRefByDescriptor returns the ref of the node matching want's Identity (preferred,
+// works even for empty-named inputs) or role+name.
 func findRefByDescriptor(nodes []SnapNode, want RefDescriptor) (string, bool) {
+	if want.Identity != "" {
+		for _, n := range nodes {
+			if n.Identity == want.Identity {
+				return n.Ref, true
+			}
+		}
+	}
 	if want.Name == "" {
 		return "", false
 	}
@@ -45,15 +53,16 @@ func findRefByDescriptor(nodes []SnapNode, want RefDescriptor) (string, bool) {
 
 // Snapshot is the formatted accessibility snapshot of a tab.
 type Snapshot struct {
-	URL          string                    `json:"url"`
-	Title        string                    `json:"title"`
-	Nodes        []SnapNode                `json:"nodes"`
-	Hash         string                    `json:"hash,omitempty"`
-	Diff         string                    `json:"diff,omitempty"`
-	Unchanged    bool                      `json:"unchanged,omitempty"`
-	PageReplaced bool                      `json:"page_replaced,omitempty"`
-	Elided       map[string]int            `json:"elided,omitempty"`
-	Memoized     map[string]MemoizedRegion `json:"memoized,omitempty"`
+	URL               string                    `json:"url"`
+	Title             string                    `json:"title"`
+	Nodes             []SnapNode                `json:"nodes"`
+	Hash              string                    `json:"hash,omitempty"`
+	Diff              string                    `json:"diff,omitempty"`
+	Unchanged         bool                      `json:"unchanged,omitempty"`
+	PageReplaced      bool                      `json:"page_replaced,omitempty"`
+	Elided            map[string]int            `json:"elided,omitempty"`
+	Memoized          map[string]MemoizedRegion `json:"memoized,omitempty"`
+	InjectionWarnings []string                  `json:"injection_warnings,omitempty"`
 }
 
 var skipRoles = map[string]bool{
@@ -77,6 +86,10 @@ var leafRoles = map[string]bool{
 // It returns the nodes, a ref→backend-node map (fast-path resolution), and a
 // ref→descriptor map (F1 stable identity for re-resolution after a re-render).
 func buildSnapshot(nodes []*accessibility.Node) ([]SnapNode, map[string]cdp.BackendNodeID, map[string]RefDescriptor) {
+	return buildSnapshotOffset(nodes, 0)
+}
+
+func buildSnapshotOffset(nodes []*accessibility.Node, refOffset int) ([]SnapNode, map[string]cdp.BackendNodeID, map[string]RefDescriptor) {
 	byID := make(map[accessibility.NodeID]*accessibility.Node, len(nodes))
 	var root *accessibility.Node
 	for _, n := range nodes {
@@ -86,24 +99,28 @@ func buildSnapshot(nodes []*accessibility.Node) ([]SnapNode, map[string]cdp.Back
 		}
 	}
 	b := &snapBuilder{
-		byID:  byID,
-		refs:  make(map[string]cdp.BackendNodeID),
-		descs: make(map[string]RefDescriptor),
+		byID:          byID,
+		refs:          make(map[string]cdp.BackendNodeID),
+		descs:         make(map[string]RefDescriptor),
+		siblingCounts: make(map[string]int),
+		refOffset:     refOffset,
 	}
 	if root != nil {
-		b.walk(root, 0, "")
+		b.walk(root, 0, "", "")
 	}
 	return b.out, b.refs, b.descs
 }
 
 type snapBuilder struct {
-	byID  map[accessibility.NodeID]*accessibility.Node
-	out   []SnapNode
-	refs  map[string]cdp.BackendNodeID
-	descs map[string]RefDescriptor
+	byID          map[accessibility.NodeID]*accessibility.Node
+	out           []SnapNode
+	refs          map[string]cdp.BackendNodeID
+	descs         map[string]RefDescriptor
+	siblingCounts map[string]int
+	refOffset     int
 }
 
-func (b *snapBuilder) walk(n *accessibility.Node, depth int, parentName string) {
+func (b *snapBuilder) walk(n *accessibility.Node, depth int, parentName, labeledAncestor string) {
 	role := axString(n.Role)
 	name := axString(n.Name)
 
@@ -124,39 +141,49 @@ func (b *snapBuilder) walk(n *accessibility.Node, depth int, parentName string) 
 
 	childDepth := depth
 	childParent := parentName
+	childAncestor := labeledAncestor
 
 	if keep && leafRoles[role] {
-		b.add(n, depth, role, name)
+		b.add(n, depth, role, name, labeledAncestor)
 		return
 	}
 
 	if keep {
-		b.add(n, depth, role, name)
+		b.add(n, depth, role, name, labeledAncestor)
 		childDepth = depth + 1
 		childParent = name
+		if name != "" {
+			childAncestor = clipText(name, 40)
+		}
 	}
 
 	for _, id := range n.ChildIDs {
 		if c := b.byID[id]; c != nil {
-			b.walk(c, childDepth, childParent)
+			b.walk(c, childDepth, childParent, childAncestor)
 		}
 	}
 }
 
-func (b *snapBuilder) add(n *accessibility.Node, depth int, role, name string) {
-	ref := fmt.Sprintf("e%d", len(b.out)+1)
+func (b *snapBuilder) add(n *accessibility.Node, depth int, role, name, labeledAncestor string) {
+	ref := fmt.Sprintf("e%d", b.refOffset+len(b.out)+1)
 	if n.BackendDOMNodeID != 0 {
 		b.refs[ref] = n.BackendDOMNodeID
 	}
 	clippedName := clipText(name, 80)
-	b.descs[ref] = RefDescriptor{Role: role, Name: clippedName}
+	sibKey := labeledAncestor + "|" + role
+	idx := b.siblingCounts[sibKey]
+	b.siblingCounts[sibKey] = idx + 1
+	identity := fmt.Sprintf("%s|%s|%s|%d", role, clippedName, labeledAncestor, idx)
+
+	b.descs[ref] = RefDescriptor{Role: role, Name: clippedName, Identity: identity}
 	b.out = append(b.out, SnapNode{
-		Ref:   ref,
-		Depth: depth,
-		Role:  role,
-		Name:  clippedName,
-		Value: clipText(axString(n.Value), 80),
-		Props: axProps(n),
+		Ref:      ref,
+		Depth:    depth,
+		Role:     role,
+		Name:     clippedName,
+		Value:    clipText(axString(n.Value), 80),
+		Props:    axProps(n),
+		Identity: identity,
 	})
 }
 
@@ -231,6 +258,9 @@ func (s Snapshot) Text() string {
 		return s.Diff
 	}
 	var b strings.Builder
+	if len(s.InjectionWarnings) > 0 {
+		fmt.Fprintf(&b, "[SECURITY WARNING: suspected prompt injection (%s)]\n", strings.Join(s.InjectionWarnings, ", "))
+	}
 	if s.PageReplaced {
 		b.WriteString("[page replaced — full snapshot]\n")
 	}

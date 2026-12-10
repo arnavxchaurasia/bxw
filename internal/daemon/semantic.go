@@ -12,22 +12,41 @@ type DeltaChanges struct {
 	Modified [][2]SnapNode // [0] = baseline, [1] = current
 }
 
-// ComputeDelta partitions differences between baseline and current snapshots.
+func nodeAlignKey(n SnapNode, occ map[string]int) string {
+	base := n.Identity
+	if base == "" {
+		if n.Name != "" {
+			base = fmt.Sprintf("%s|%s|%d", n.Role, n.Name, n.Depth)
+		} else {
+			base = n.Ref
+		}
+	}
+	idx := occ[base]
+	occ[base] = idx + 1
+	return fmt.Sprintf("%s#%d", base, idx)
+}
+
+// ComputeDelta partitions differences between baseline and current snapshots
+// using identity-aligned keys (P2) to avoid cascading phantom modifications.
 func ComputeDelta(baseline, current []SnapNode) DeltaChanges {
+	baseOcc := make(map[string]int, len(baseline))
+	baseKeys := make([]string, len(baseline))
 	baseMap := make(map[string]SnapNode, len(baseline))
-	for _, n := range baseline {
-		baseMap[n.Ref] = n
+	for i, n := range baseline {
+		k := nodeAlignKey(n, baseOcc)
+		baseKeys[i] = k
+		baseMap[k] = n
 	}
 
+	currOcc := make(map[string]int, len(current))
 	currMap := make(map[string]SnapNode, len(current))
-	for _, n := range current {
-		currMap[n.Ref] = n
-	}
 
 	var d DeltaChanges
 
 	for _, c := range current {
-		b, exists := baseMap[c.Ref]
+		k := nodeAlignKey(c, currOcc)
+		currMap[k] = c
+		b, exists := baseMap[k]
 		if !exists {
 			d.Added = append(d.Added, c)
 		} else if b.Name != c.Name || b.Value != c.Value || b.Role != c.Role || strings.Join(b.Props, ",") != strings.Join(c.Props, ",") {
@@ -35,8 +54,8 @@ func ComputeDelta(baseline, current []SnapNode) DeltaChanges {
 		}
 	}
 
-	for _, b := range baseline {
-		if _, exists := currMap[b.Ref]; !exists {
+	for i, b := range baseline {
+		if _, exists := currMap[baseKeys[i]]; !exists {
 			d.Removed = append(d.Removed, b)
 		}
 	}

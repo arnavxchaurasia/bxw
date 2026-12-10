@@ -13,12 +13,14 @@ import (
 	"bxw/internal/osport"
 )
 
-// Put stores data in the content-addressed cache and returns its resource URI and SHA-256 hash.
-func Put(data []byte, ext string) (uri string, hash string, err error) {
-	p := osport.Current()
-	cacheDir := p.CacheDir()
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return "", "", err
+// ScreenshotsDir returns the dedicated directory where PNG screenshots are stored.
+func ScreenshotsDir() string {
+	return osport.Current().ScreenshotsDir()
+}
+
+func putToDir(dir string, data []byte, ext string) (uri string, hash string, target string, err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", "", err
 	}
 
 	h := sha256.Sum256(data)
@@ -31,28 +33,46 @@ func Put(data []byte, ext string) (uri string, hash string, err error) {
 		fileName += ext
 	}
 
-	target := filepath.Join(cacheDir, fileName)
+	target = filepath.Join(dir, fileName)
 	if err := os.WriteFile(target, data, 0o644); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	uri = fmt.Sprintf("bxw://cache/%s", fileName)
-	return uri, hash, nil
+	return uri, hash, target, nil
 }
 
-// Get retrieves data from the cache by filename or hash.
+// Put stores data in the content-addressed cache and returns its resource URI and SHA-256 hash.
+func Put(data []byte, ext string) (uri string, hash string, err error) {
+	uri, hash, _, err = putToDir(osport.Current().CacheDir(), data, ext)
+	return uri, hash, err
+}
+
+// PutScreenshot stores a PNG screenshot in the dedicated screenshots folder and
+// returns its resource URI and absolute file path.
+func PutScreenshot(data []byte) (uri string, target string, err error) {
+	uri, _, target, err = putToDir(ScreenshotsDir(), data, ".png")
+	return uri, target, err
+}
+
+// Get retrieves data from the cache (or screenshots folder) by filename or URI.
 func Get(ref string) ([]byte, error) {
-	p := osport.Current()
-	ref = strings.TrimPrefix(ref, "bxw://cache/")
-	target := filepath.Join(p.CacheDir(), ref)
-	return os.ReadFile(target)
+	return os.ReadFile(FilePath(ref))
 }
 
-// FilePath returns the absolute disk path for a cached resource.
+// FilePath returns the absolute disk path for a cached resource or screenshot.
 func FilePath(ref string) string {
 	p := osport.Current()
 	ref = strings.TrimPrefix(ref, "bxw://cache/")
-	return filepath.Join(p.CacheDir(), ref)
+	cachePath := filepath.Join(p.CacheDir(), ref)
+	if _, err := os.Stat(cachePath); err == nil {
+		return cachePath
+	}
+	shotPath := filepath.Join(ScreenshotsDir(), ref)
+	if _, err := os.Stat(shotPath); err == nil {
+		return shotPath
+	}
+	return cachePath
 }
 
 // EvictLRU enforces the maxCacheMB limit by removing the oldest accessed files.

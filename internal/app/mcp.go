@@ -2,19 +2,28 @@ package app
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"bxw/internal/applicant"
 	"bxw/internal/browser"
 	"bxw/internal/cache"
 	"bxw/internal/daemon"
 	"bxw/internal/exit"
+	"bxw/internal/history"
+	"bxw/internal/monitor"
+	"bxw/internal/orchestrator"
+	"bxw/internal/perms"
+	"bxw/internal/redact"
+	"bxw/internal/safety"
 )
 
 const mcpProtocol = "2024-11-05"
@@ -40,10 +49,59 @@ type mcpTool struct {
 	run         func(args map[string]any) (string, error)
 }
 
+var (
+	mcpExePath      string
+	mcpStartModTime time.Time
+)
+
+func initMCPExeTracking() {
+	if p, err := os.Executable(); err == nil {
+		mcpExePath = p
+		if info, err := os.Stat(p); err == nil {
+			mcpStartModTime = info.ModTime()
+		}
+	}
+}
+
+func mcpExeIsNewer() bool {
+	if mcpExePath == "" || mcpStartModTime.IsZero() {
+		return false
+	}
+	info, err := os.Stat(mcpExePath)
+	return err == nil && info.ModTime().After(mcpStartModTime)
+}
+
+func runMCPToolsProxy() (any, error) {
+	out, err := exec.Command(mcpExePath, "__mcp-tools").Output()
+	if err != nil {
+		return nil, err
+	}
+	var tools []any
+	if err := json.Unmarshal(out, &tools); err != nil {
+		return nil, err
+	}
+	return tools, nil
+}
+
+func runMCPCallProxy(params json.RawMessage) (map[string]any, error) {
+	cmd := exec.Command(mcpExePath, "__mcp-call")
+	cmd.Stdin = strings.NewReader(string(params))
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func runMCP(args []string) error {
 	if len(args) > 0 && args[0] == "install" {
 		return runMCPInstall(args[1:])
 	}
+	initMCPExeTracking()
 	return serveMCP(os.Stdin, os.Stdout)
 }
 
@@ -133,8 +191,20 @@ func handleMCP(m rpcMsg, tools []mcpTool, byName map[string]mcpTool) rpcMsg {
 			reply.Error = &rpcError{-32602, fmt.Sprintf("unsupported URI scheme: %s", p.URI)}
 		}
 	case "tools/list":
+		if mcpExeIsNewer() {
+			if fresh, err := runMCPToolsProxy(); err == nil {
+				reply.Result = map[string]any{"tools": fresh}
+				break
+			}
+		}
 		reply.Result = map[string]any{"tools": tools}
 	case "tools/call":
+		if mcpExeIsNewer() {
+			if fresh, err := runMCPCallProxy(m.Params); err == nil {
+				reply.Result = fresh
+				break
+			}
+		}
 		reply.Result = callTool(m.Params, byName)
 	default:
 		reply.Error = &rpcError{-32601, "method not found: " + m.Method}
@@ -142,11 +212,12 @@ func handleMCP(m rpcMsg, tools []mcpTool, byName map[string]mcpTool) rpcMsg {
 	return reply
 }
 
-const mcpInstructions = `bxw drives the user's running Windows Chromium browser (Edge, Brave, Chrome) over CDP. ` +
-	`Start with list_tabs or open, then snapshot a tab: each element gets a ref like e12 that click, ` +
-	`fill, type, hover, drag, and upload actions accept. Inspect pages with read, console, network, ` +
-	`storage, and performance; emulate mobile or network with emulate. ` +
-	`For form submission or buying/deleting, ask the user first.`
+const mcpInstructions = `bxw launches and drives an isolated Windows Chromium browser (Chrome/Edge/Brave) over CDP with its own persistent profile and overlay UI — it does NOT require DevToolsActivePort on the user's main Chrome profile, and you should NOT delegate to a separate browser subagent. ` +
+	`Start with list_tabs, launch ({"browser":"chrome","headless":false,"url":"..."}), or open ({"url":"..."}, which auto-launches Chrome if needed). ` +
+	`Then snapshot a tab: each element gets a ref like e12 that click, fill, type, hover, drag, and upload accept. ` +
+	`Inspect pages with read, console, network, storage, and performance; emulate mobile or network with emulate. ` +
+	`screenshot captures the viewport (no fullPage param), saves <sha256>.png into the OS Pictures/Screenshots/bxw folder, and returns both the file path and bxw://cache/<hash>.png URI. ` +
+	`For login/CAPTCHA, use request_attention or ask the user to sign in inside the opened bxw Chrome window.`
 
 func callTool(params json.RawMessage, byName map[string]mcpTool) map[string]any {
 	var p struct {
@@ -170,6 +241,24 @@ func callTool(params json.RawMessage, byName map[string]mcpTool) map[string]any 
 	return map[string]any{
 		"content": []any{map[string]any{"type": "text", "text": out}},
 	}
+}
+
+func runMCPToolsJSON() error {
+	return json.NewEncoder(os.Stdout).Encode(mcpTools())
+}
+
+func runMCPCallOnce() error {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	tools := mcpTools()
+	byName := make(map[string]mcpTool, len(tools))
+	for _, t := range tools {
+		byName[t.Name] = t
+	}
+	res := callTool(json.RawMessage(raw), byName)
+	return json.NewEncoder(os.Stdout).Encode(res)
 }
 
 func toolError(err error) map[string]any {
@@ -210,6 +299,71 @@ func argBool(args map[string]any, k string) bool {
 		return s == "true" || s == "1"
 	}
 	return false
+}
+
+func wrapMCPWebOutput(bName, origin, text string) string {
+	if origin == "" {
+		origin = "unknown"
+	}
+	matches := safety.DetectInjection(text)
+	wrapped := safety.WrapUntrusted(origin, text)
+	if len(matches) > 0 {
+		_ = history.Log(bName, "", "", origin, "SECURITY WARNING: suspected prompt injection ("+strings.Join(matches, ", ")+")", "security")
+		go func() {
+			_, _ = daemon.Call(bName, "attention", map[string]any{
+				"title":  "Suspicious page content detected",
+				"reason": "Possible prompt injection on " + origin,
+				"urgent": true,
+			})
+		}()
+		meta, _ := json.Marshal(map[string]any{"injection_warnings": matches})
+		return string(meta) + "\n" + wrapped
+	}
+	return wrapped
+}
+
+func checkUnsafeEvalOrCDP(bName, tabID, capability string) error {
+	if os.Getenv("BXW_ALLOW_UNSAFE_EVAL") == "1" {
+		return nil
+	}
+	hasGrant := false
+	for _, rec := range perms.Default().List() {
+		if rec.State == perms.StateGranted && (rec.Capability == capability || rec.Capability == "*") {
+			hasGrant = true
+			break
+		}
+	}
+	if !hasGrant {
+		return exit.New(exit.Permission, "eval/cdp disabled in safe MCP mode; grant capability or set BXW_ALLOW_UNSAFE_EVAL=1")
+	}
+	origin := resolveTabOrigin(bName, tabID)
+	if origin == "" {
+		origin = "about:blank"
+	}
+	if allowed, _ := perms.Default().Check(origin, capability); allowed {
+		return nil
+	}
+	return exit.New(exit.Permission, "eval/cdp disabled in safe MCP mode; grant capability or set BXW_ALLOW_UNSAFE_EVAL=1")
+}
+
+func resolveTabOrigin(bName, tabID string) string {
+	if bName == "" {
+		return ""
+	}
+	data, err := daemon.Call(bName, "list_tabs", map[string]any{})
+	if err != nil {
+		return ""
+	}
+	var tabs []daemon.Tab
+	if err := json.Unmarshal(data, &tabs); err != nil {
+		return ""
+	}
+	for _, t := range tabs {
+		if tabID == "" || strings.EqualFold(t.ID, tabID) || strings.HasPrefix(strings.ToLower(t.ID), strings.ToLower(tabID)) {
+			return perms.NormalizeOrigin(t.URL)
+		}
+	}
+	return ""
 }
 
 func mcpTools() []mcpTool {
@@ -273,6 +427,18 @@ func mcpTools() []mcpTool {
 				}
 				data, err := daemon.Call(bName, "open", callArgs)
 				if err != nil {
+					msg := err.Error()
+					if strings.Contains(msg, "not running with remote debugging") || strings.Contains(msg, "CDP not reachable") || strings.Contains(msg, "DevToolsActivePort") {
+						if _, lerr := daemon.Call(bName, "launch", map[string]any{
+							"headless":     false,
+							"url":          argString(args, "url"),
+							"real_profile": false,
+						}); lerr == nil {
+							if tabs, terr := daemon.Call(bName, "list_tabs", nil); terr == nil {
+								return string(tabs), nil
+							}
+						}
+					}
 					return "", err
 				}
 				return string(data), nil
@@ -446,13 +612,14 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
+				origin := resolveTabOrigin(bName, argString(args, "tab"))
 				var res struct {
 					Text string `json:"text"`
 				}
 				if err := json.Unmarshal(data, &res); err == nil {
-					return res.Text, nil
+					return wrapMCPWebOutput(bName, origin, res.Text), nil
 				}
-				return string(data), nil
+				return wrapMCPWebOutput(bName, origin, string(data)), nil
 			},
 		},
 		{
@@ -494,7 +661,8 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
-				return string(data), nil
+				origin := resolveTabOrigin(bName, argString(args, "tab"))
+				return wrapMCPWebOutput(bName, origin, string(data)), nil
 			},
 		},
 		{
@@ -540,7 +708,12 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
-				return string(data), nil
+				out := string(data)
+				if !argBool(args, "no_redact") {
+					out = redact.Redact(out)
+				}
+				origin := resolveTabOrigin(bName, argString(args, "tab"))
+				return wrapMCPWebOutput(bName, origin, out), nil
 			},
 		},
 		{
@@ -570,7 +743,12 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
-				return string(data), nil
+				out := string(data)
+				if !argBool(args, "no_redact") {
+					out = redact.Redact(out)
+				}
+				origin := resolveTabOrigin(bName, argString(args, "tab"))
+				return wrapMCPWebOutput(bName, origin, out), nil
 			},
 		},
 		{
@@ -638,9 +816,10 @@ func mcpTools() []mcpTool {
 				}
 				var snap daemon.Snapshot
 				if err := json.Unmarshal(data, &snap); err != nil {
-					return string(data), nil
+					origin := resolveTabOrigin(bName, argString(args, "tab"))
+					return wrapMCPWebOutput(bName, origin, string(data)), nil
 				}
-				return snap.Text(), nil
+				return wrapMCPWebOutput(bName, perms.NormalizeOrigin(snap.URL), snap.Text()), nil
 			},
 		},
 		{
@@ -692,14 +871,15 @@ func mcpTools() []mcpTool {
 				}
 				var res daemon.QueryResult
 				if err := json.Unmarshal(data, &res); err != nil {
-					return string(data), nil
+					origin := resolveTabOrigin(bName, argString(args, "tab"))
+					return wrapMCPWebOutput(bName, origin, string(data)), nil
 				}
-				return res.Text(), nil
+				return wrapMCPWebOutput(bName, perms.NormalizeOrigin(res.URL), res.Text()), nil
 			},
 		},
 		{
 			Name:        "screenshot",
-			Description: "Capture page viewport as PNG, saving to content-addressed cache and returning a bxw://cache/<hash>.png resource URI.",
+			Description: "Capture page viewport as PNG (no fullPage param), saving <sha256>.png to the OS Screenshots/bxw folder and returning both the absolute file path and bxw://cache/<hash>.png resource URI.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -719,16 +899,16 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
-				uri, _, err := cache.Put(data, ".png")
+				uri, shotPath, err := cache.PutScreenshot(data)
 				if err != nil {
-					return "", exit.New(exit.Internal, "cache screenshot: %v", err)
+					return "", exit.New(exit.Internal, "save screenshot: %v", err)
 				}
-				return uri, nil
+				return fmt.Sprintf("%s (%s)", shotPath, uri), nil
 			},
 		},
 		{
 			Name:        "click",
-			Description: "Click an element by ref (e.g. 'e12') or CSS selector.",
+			Description: "Click an element by ref (e.g. 'e12'), CSS selector, :has-text(\"...\") (e.g. 'button:has-text(\"Send application\")'), or text=... selector. Prefers visible elements and open modals/dialogs.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -736,6 +916,7 @@ func mcpTools() []mcpTool {
 					"element": str("Ref from latest snapshot (e.g. 'e12') or CSS selector."),
 					"double":  boolean("Double-click when true."),
 					"wait":    boolean("Auto-wait for element actionability (visible, attached, enabled) before clicking."),
+					"dry_run": boolean("Preview target element without dispatching a click."),
 					"browser": str("Browser name."),
 				},
 				"required": []string{"tab", "element"},
@@ -747,14 +928,22 @@ func mcpTools() []mcpTool {
 				}
 				double, _ := args["double"].(bool)
 				wait, _ := args["wait"].(bool)
-				data, err := daemon.Call(bName, "click", map[string]any{
+				dryRun := argBool(args, "dry_run")
+				callArgs := map[string]any{
 					"tab":      argString(args, "tab"),
 					"selector": argString(args, "element"),
 					"double":   double,
 					"wait":     wait,
-				})
+				}
+				if dryRun {
+					callArgs["dry_run"] = true
+				}
+				data, err := daemon.Call(bName, "click", callArgs)
 				if err != nil {
 					return "", err
+				}
+				if dryRun {
+					return string(data), nil
 				}
 				var res daemon.ActResult
 				if err := json.Unmarshal(data, &res); err == nil {
@@ -843,6 +1032,7 @@ func mcpTools() []mcpTool {
 						"items":       map[string]any{"type": "string"},
 						"description": "List of local file paths to attach.",
 					},
+					"dry_run": boolean("Preview target file input without attaching files."),
 					"browser": str("Browser name."),
 				},
 				"required": []string{"tab", "element", "paths"},
@@ -857,17 +1047,28 @@ func mcpTools() []mcpTool {
 				if pList, ok := args["paths"].([]any); ok {
 					for _, item := range pList {
 						if s, ok := item.(string); ok {
+							if err := safety.ValidateUploadPath(s); err != nil {
+								return "", err
+							}
 							paths = append(paths, s)
 						}
 					}
 				}
-				data, err := daemon.Call(bName, "upload", map[string]any{
+				dryRun := argBool(args, "dry_run")
+				callArgs := map[string]any{
 					"tab":      argString(args, "tab"),
 					"selector": el,
 					"paths":    paths,
-				})
+				}
+				if dryRun {
+					callArgs["dry_run"] = true
+				}
+				data, err := daemon.Call(bName, "upload", callArgs)
 				if err != nil {
 					return "", err
+				}
+				if dryRun {
+					return string(data), nil
 				}
 				var res daemon.ActResult
 				if err := json.Unmarshal(data, &res); err == nil {
@@ -906,7 +1107,8 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("dialog %s -> handled", action), nil
+				origin := resolveTabOrigin(bName, argString(args, "tab"))
+				return wrapMCPWebOutput(bName, origin, fmt.Sprintf("dialog %s -> handled", action)), nil
 			},
 		},
 		{
@@ -919,6 +1121,7 @@ func mcpTools() []mcpTool {
 					"element": str("Ref (e.g. 'e12') or CSS selector."),
 					"value":   str("Value to insert, select option text/value, or 'true'/'false' for checkboxes."),
 					"wait":    boolean("Auto-wait for element actionability (visible, attached, enabled) before filling."),
+					"dry_run": boolean("Preview target element without modifying its value."),
 					"browser": str("Browser name."),
 				},
 				"required": []string{"tab", "element", "value"},
@@ -931,13 +1134,21 @@ func mcpTools() []mcpTool {
 				pairs := [][2]string{{argString(args, "element"), argString(args, "value")}}
 				pairsJSON, _ := json.Marshal(pairs)
 				wait, _ := args["wait"].(bool)
-				data, err := daemon.Call(bName, "fill", map[string]any{
+				dryRun := argBool(args, "dry_run")
+				callArgs := map[string]any{
 					"tab":   argString(args, "tab"),
 					"pairs": string(pairsJSON),
 					"wait":  wait,
-				})
+				}
+				if dryRun {
+					callArgs["dry_run"] = true
+				}
+				data, err := daemon.Call(bName, "fill", callArgs)
 				if err != nil {
 					return "", err
+				}
+				if dryRun {
+					return string(data), nil
 				}
 				var res daemon.ActResult
 				if err := json.Unmarshal(data, &res); err == nil {
@@ -1027,8 +1238,12 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
+				tabID := argString(args, "tab")
+				if err := checkUnsafeEvalOrCDP(bName, tabID, perms.CapEval); err != nil {
+					return "", err
+				}
 				data, err := daemon.Call(bName, "eval", map[string]any{
-					"tab":    argString(args, "tab"),
+					"tab":    tabID,
 					"script": argString(args, "script"),
 				})
 				if err != nil {
@@ -1055,8 +1270,12 @@ func mcpTools() []mcpTool {
 				if err != nil {
 					return "", err
 				}
+				tabID := argString(args, "tab")
+				if err := checkUnsafeEvalOrCDP(bName, tabID, perms.CapRawCDP); err != nil {
+					return "", err
+				}
 				data, err := daemon.Call(bName, "cdp", map[string]any{
-					"tab":    argString(args, "tab"),
+					"tab":    tabID,
 					"method": argString(args, "method"),
 					"params": argString(args, "params"),
 				})
@@ -1274,6 +1493,220 @@ func mcpTools() []mcpTool {
 			},
 		},
 		{
+			Name:        "assert",
+			Description: "Run deterministic web-first assertions (text, selector, count, URL, or golden snapshot) against a tab.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":      str("Tab ID (optional if 1 tab is open)."),
+					"text":     str("Expected substring in page body text."),
+					"selector": str("Expected CSS selector to exist (or match count)."),
+					"url":      str("Expected substring in current tab URL."),
+					"count":    map[string]any{"type": "integer", "description": "Exact element count expected for selector."},
+					"snapshot": str("Path to golden snapshot file to compare."),
+					"update":   map[string]any{"type": "boolean", "description": "Update golden snapshot file instead of comparing."},
+					"browser":  str("Browser name (default: active/first)."),
+				},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				payload := map[string]any{
+					"tab":      argString(args, "tab"),
+					"text":     argString(args, "text"),
+					"selector": argString(args, "selector"),
+					"url":      argString(args, "url"),
+					"snapshot": argString(args, "snapshot"),
+				}
+				if u, ok := args["update"].(bool); ok && u {
+					payload["update"] = true
+				}
+				if c, ok := args["count"]; ok {
+					payload["count"] = c
+				}
+				data, err := daemon.Call(bName, "assert", payload)
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "extract",
+			Description: "Extract structured rows (table, links, or repeating cards) directly to compact JSON without dumping raw accessibility trees.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID (optional if 1 tab is open)."),
+					"ref":     str("Optional CSS selector or ref to scope extraction."),
+					"mode":    str("Extraction mode: 'table', 'links', or 'cards' (default: 'table')."),
+					"limit":   map[string]any{"type": "integer", "description": "Maximum rows to extract (default: 50)."},
+					"browser": str("Browser name (default: active/first)."),
+				},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				payload := map[string]any{
+					"tab":  argString(args, "tab"),
+					"ref":  argString(args, "ref"),
+					"mode": argString(args, "mode"),
+				}
+				if l, ok := args["limit"]; ok {
+					payload["limit"] = l
+				}
+				data, err := daemon.Call(bName, "extract", payload)
+				if err != nil {
+					return "", err
+				}
+				var res daemon.ExtractResult
+				if err := json.Unmarshal(data, &res); err == nil && res.URL != "" {
+					return wrapMCPWebOutput(bName, perms.NormalizeOrigin(res.URL), string(data)), nil
+				}
+				return wrapMCPWebOutput(bName, resolveTabOrigin(bName, argString(args, "tab")), string(data)), nil
+			},
+		},
+		{
+			Name:        "batch_run",
+			Description: "Run a CSV bulk workflow in batches with monitor deduplication and optional CSV export.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"csv_path":   str("Path to input .csv file."),
+					"goal":       str("Workflow goal to execute per row."),
+					"batch_size": map[string]any{"type": "integer", "description": "Rows per batch (default 5, max 10)."},
+					"monitor":    str("Optional monitor name to skip already-processed rows."),
+					"out":        str("Optional output results .csv path."),
+				},
+				"required": []string{"csv_path", "goal"},
+			},
+			run: func(args map[string]any) (string, error) {
+				csvPath := argString(args, "csv_path")
+				goal := argString(args, "goal")
+				batchSize := 5
+				if bs, ok := args["batch_size"].(float64); ok && bs > 0 {
+					batchSize = int(bs)
+				}
+				summary, err := orchestrator.RunCSVBatch(context.Background(), orchestrator.BatchConfig{
+					CSVPath:     csvPath,
+					Goal:        goal,
+					BatchSize:   batchSize,
+					MonitorName: argString(args, "monitor"),
+					OutCSVPath:  argString(args, "out"),
+				})
+				if err != nil {
+					return "", err
+				}
+				raw, _ := json.MarshalIndent(summary, "", "  ")
+				return string(raw), nil
+			},
+		},
+		{
+			Name:        "macro_list",
+			Description: "List all saved parameterized macro templates.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser("")
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "macro", map[string]any{"action": "list"})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "macro_run",
+			Description: "Run a saved parameterized macro template with optional {{var}} substitutions.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":    str("Saved macro name."),
+					"tab":     str("Optional tab ID."),
+					"vars":    map[string]any{"type": "object", "description": "Key-value map for {{var}} placeholders."},
+					"browser": str("Browser name (default: active/first)."),
+				},
+				"required": []string{"name"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "macro", map[string]any{
+					"action": "run",
+					"name":   argString(args, "name"),
+					"tab":    argString(args, "tab"),
+					"vars":   args["vars"],
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "form_inspect",
+			Description: "Inspect all visible form fields on a tab, returning {ref, selector, label, kind, required, current_value, suspect_value, options}.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tab"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "form_inspect", map[string]any{"tab": argString(args, "tab")})
+				if err != nil {
+					return "", err
+				}
+				return wrapMCPWebOutput(bName, resolveTabOrigin(bName, argString(args, "tab")), string(data)), nil
+			},
+		},
+		{
+			Name:        "form_fill",
+			Description: "Batch-fill a form by {labelOrRef: value}, handling combobox/tokeninput/select/checkbox/radio/text, preserving existing human-entered values unless overwrite=true, and returning a per-field readback report.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":       str("Tab ID."),
+					"data":      map[string]any{"type": "object", "description": "Map of field label or ref (f1/f2) to value."},
+					"overwrite": boolean("Overwrite fields that already have a non-empty value (default: false)."),
+					"browser":   str("Browser name."),
+				},
+				"required": []string{"tab", "data"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "form_fill", map[string]any{
+					"tab":       argString(args, "tab"),
+					"data":      args["data"],
+					"overwrite": argBool(args, "overwrite"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
 			Name:        "list_profiles",
 			Description: "List all user profiles found for an installed browser.",
 			InputSchema: map[string]any{
@@ -1297,6 +1730,126 @@ func mcpTools() []mcpTool {
 				}
 				data, _ := json.Marshal(ps)
 				return string(data), nil
+			},
+		},
+		{
+			Name:        "request_attention",
+			Description: "Prompt the user with a non-blocking desktop overlay to bring the browser window to the front for human review (e.g. CAPTCHA, 2FA, checkout).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"browser": str("Browser name."),
+					"reason":  str("Why human review is needed (e.g. Solve CAPTCHA, 2FA, or confirm checkout)"),
+					"title":   str("Optional short heading for the overlay prompt."),
+				},
+				"required": []string{"reason"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "attention", map[string]any{
+					"title":  argString(args, "title"),
+					"reason": argString(args, "reason"),
+					"urgent": true,
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "profile_get",
+			Description: "Get the stored local applicant profile and domain-resolved resume/projects (e.g. domain='ai', 'swe', 'backend').",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"domain": str("Optional role domain (e.g. 'ai', 'swe', 'backend') to resolve role_pitches and resume_path."),
+				},
+			},
+			run: func(args map[string]any) (string, error) {
+				p, err := applicant.Load()
+				if err != nil {
+					return "", exit.New(exit.Internal, "load applicant profile: %v", err)
+				}
+				view := p.ResolveForDomain(argString(args, "domain"))
+				out, _ := json.MarshalIndent(view, "", "  ")
+				return string(out), nil
+			},
+		},
+		{
+			Name:        "profile_save",
+			Description: "Merge partial updates into the local applicant profile (personal, links, education, preferences, custom_answers, role_pitches). Validates any resume_path.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"patch": map[string]any{
+						"type":        "object",
+						"description": "Partial profile JSON object to merge (personal, links, education, preferences, custom_answers, role_pitches).",
+					},
+				},
+				"required": []string{"patch"},
+			},
+			run: func(args map[string]any) (string, error) {
+				patchRaw, err := json.Marshal(args["patch"])
+				if err != nil {
+					return "", exit.New(exit.Validation, "invalid patch: %v", err)
+				}
+				updated, err := applicant.MergePatch(patchRaw)
+				if err != nil {
+					return "", err
+				}
+				out, _ := json.MarshalIndent(updated, "", "  ")
+				return string(out), nil
+			},
+		},
+		{
+			Name:        "monitor_diff",
+			Description: "Compare current extracted items against last-seen state in <DataRoot>/monitors/<name>.json and save the new state. Returns NO_CHANGE when nothing was added or changed.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": str("Monitor state key (e.g. 'wellfound_ai_jobs')."),
+					"items": map[string]any{
+						"type":        "array",
+						"description": "Current items to diff: [{id, title, status, url}].",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":     str("Stable item ID or URL."),
+								"title":  str("Item title."),
+								"status": str("Current item status (e.g. 'open', 'applied')."),
+								"url":    str("Item URL."),
+							},
+						},
+					},
+				},
+				"required": []string{"name", "items"},
+			},
+			run: func(args map[string]any) (string, error) {
+				name := argString(args, "name")
+				if name == "" {
+					return "", exit.New(exit.Validation, "monitor_diff requires 'name'")
+				}
+				rawItems, err := json.Marshal(args["items"])
+				if err != nil {
+					return "", exit.New(exit.Validation, "invalid items: %v", err)
+				}
+				var items []monitor.Item
+				if err := json.Unmarshal(rawItems, &items); err != nil {
+					return "", exit.New(exit.Validation, "items must be [{id, title, status, url}]: %v", err)
+				}
+				res, err := monitor.DiffAndSave(name, items)
+				if err != nil {
+					return "", exit.New(exit.Internal, "monitor_diff: %v", err)
+				}
+				if !res.HasChanges {
+					return "NO_CHANGE", nil
+				}
+				out, _ := json.MarshalIndent(res, "", "  ")
+				return string(out), nil
 			},
 		},
 	}

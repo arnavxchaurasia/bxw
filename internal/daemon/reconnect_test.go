@@ -15,6 +15,7 @@ import (
 
 	"bxw/internal/browser"
 	"bxw/internal/exit"
+	"bxw/internal/osport"
 )
 
 // TestR2SelfHealReconnect simulates a dropped TabConn (ws connection closed mid-session)
@@ -24,6 +25,7 @@ func TestR2SelfHealReconnect(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping live browser reconnect test in short mode")
 	}
+	t.Setenv("BXW_ALLOW_LOCALHOST", "1")
 
 	bs := browser.Installed()
 	if len(bs) == 0 {
@@ -66,10 +68,12 @@ func TestR2SelfHealReconnect(t *testing.T) {
 		profileOf: make(map[cdp.BrowserContextID]string),
 	}
 
+	d.teardownBrowser(osport.Current())
 	if err := d.launch(true, server.URL, false); err != nil {
 		t.Fatalf("launch headless %s: %v", targetBrowser.Name, err)
 	}
 	defer func() {
+		d.teardownBrowser(osport.Current())
 		if d.agentPID != 0 {
 			if proc, err := os.FindProcess(d.agentPID); err == nil {
 				_ = proc.Kill()
@@ -88,9 +92,6 @@ func TestR2SelfHealReconnect(t *testing.T) {
 					tabID = tab.ID
 					break
 				}
-			}
-			if tabID == "" && tabs[0].URL != "about:blank" {
-				tabID = tabs[0].ID
 			}
 		}
 		if tabID != "" {

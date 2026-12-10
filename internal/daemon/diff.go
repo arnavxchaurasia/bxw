@@ -87,48 +87,33 @@ func DeleteTabState(browser, tabID string) error {
 	return nil
 }
 
-// DiffSnapshots produces a terse delta between a baseline and the current snapshot.
+// DiffSnapshots produces a terse delta between a baseline and the current snapshot
+// using identity-aligned matching so DOM insertions do not cause phantom renumbering diffs.
 func DiffSnapshots(baseline []SnapNode, current []SnapNode) (diff string, changedCount int) {
 	if len(baseline) == 0 {
 		return "", len(current)
 	}
 
-	baseMap := make(map[string]SnapNode, len(baseline))
-	for _, n := range baseline {
-		baseMap[n.Ref] = n
-	}
-
-	currMap := make(map[string]SnapNode, len(current))
-	for _, n := range current {
-		currMap[n.Ref] = n
-	}
-
+	delta := ComputeDelta(baseline, current)
 	var sb strings.Builder
 
-	// Check additions & modifications
-	for _, c := range current {
-		b, exists := baseMap[c.Ref]
-		if !exists {
-			sb.WriteString("+ ")
-			sb.WriteString(formatNode(c))
-			sb.WriteByte('\n')
-			changedCount++
-		} else if b.Name != c.Name || b.Value != c.Value || b.Role != c.Role || strings.Join(b.Props, ",") != strings.Join(c.Props, ",") {
-			sb.WriteString("~ ")
-			sb.WriteString(formatNode(c))
-			sb.WriteByte('\n')
-			changedCount++
-		}
+	for _, c := range delta.Added {
+		sb.WriteString("+ ")
+		sb.WriteString(formatNode(c))
+		sb.WriteByte('\n')
+		changedCount++
 	}
-
-	// Check removals
-	for _, b := range baseline {
-		if _, exists := currMap[b.Ref]; !exists {
-			sb.WriteString("- ")
-			sb.WriteString(formatNode(b))
-			sb.WriteByte('\n')
-			changedCount++
-		}
+	for _, pair := range delta.Modified {
+		sb.WriteString("~ ")
+		sb.WriteString(formatNode(pair[1]))
+		sb.WriteByte('\n')
+		changedCount++
+	}
+	for _, b := range delta.Removed {
+		sb.WriteString("- ")
+		sb.WriteString(formatNode(b))
+		sb.WriteByte('\n')
+		changedCount++
 	}
 
 	if changedCount == 0 {

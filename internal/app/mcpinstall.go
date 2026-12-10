@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"bxw/internal/exit"
 )
@@ -17,27 +18,57 @@ type clientTarget struct {
 }
 
 func clientTargets() []clientTarget {
-	appData := os.Getenv("APPDATA")
-	userProfile := os.Getenv("USERPROFILE")
-	if userProfile == "" {
-		userProfile, _ = os.UserHomeDir()
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = os.Getenv("USERPROFILE")
+	}
+
+	var claudeDir, vscodeDir string
+	switch runtime.GOOS {
+	case "windows":
+		appData := os.Getenv("APPDATA")
+		if appData == "" && home != "" {
+			appData = filepath.Join(home, "AppData", "Roaming")
+		}
+		claudeDir = filepath.Join(appData, "Claude")
+		vscodeDir = filepath.Join(appData, "Code", "User")
+	case "darwin":
+		claudeDir = filepath.Join(home, "Library", "Application Support", "Claude")
+		vscodeDir = filepath.Join(home, "Library", "Application Support", "Code", "User")
+	default:
+		cfgHome := os.Getenv("XDG_CONFIG_HOME")
+		if cfgHome == "" {
+			cfgHome = filepath.Join(home, ".config")
+		}
+		claudeDir = filepath.Join(cfgHome, "Claude")
+		vscodeDir = filepath.Join(cfgHome, "Code", "User")
 	}
 
 	return []clientTarget{
 		{
 			Name:   "Claude Desktop",
-			Dir:    filepath.Join(appData, "Claude"),
-			Config: filepath.Join(appData, "Claude", "claude_desktop_config.json"),
+			Dir:    claudeDir,
+			Config: filepath.Join(claudeDir, "claude_desktop_config.json"),
+		},
+		{
+			Name:   "Claude Code",
+			Dir:    home,
+			Config: filepath.Join(home, ".claude.json"),
 		},
 		{
 			Name:   "Cursor",
-			Dir:    filepath.Join(userProfile, ".cursor"),
-			Config: filepath.Join(userProfile, ".cursor", "mcp.json"),
+			Dir:    filepath.Join(home, ".cursor"),
+			Config: filepath.Join(home, ".cursor", "mcp.json"),
+		},
+		{
+			Name:   "VS Code",
+			Dir:    vscodeDir,
+			Config: filepath.Join(vscodeDir, "mcp.json"),
 		},
 		{
 			Name:   "Antigravity",
-			Dir:    filepath.Join(userProfile, ".gemini", "antigravity"),
-			Config: filepath.Join(userProfile, ".gemini", "antigravity", "mcp_config.json"),
+			Dir:    filepath.Join(home, ".gemini", "config"),
+			Config: filepath.Join(home, ".gemini", "config", "mcp_config.json"),
 		},
 	}
 }

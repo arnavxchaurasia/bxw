@@ -7,10 +7,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"bxw/internal/osport"
 )
+
+var sessionMu sync.Mutex
 
 // TabSummary is a lightweight overview of a browser tab.
 type TabSummary struct {
@@ -58,6 +61,12 @@ type NoteEntry struct {
 
 // SaveSession persists structured machine state to context/<session>.json atomically.
 func SaveSession(sc SessionModel) error {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	return saveSessionLocked(sc)
+}
+
+func saveSessionLocked(sc SessionModel) error {
 	p := osport.Current()
 	ctxDir := p.ContextDir()
 	if err := os.MkdirAll(ctxDir, 0o755); err != nil {
@@ -84,6 +93,12 @@ func SaveSession(sc SessionModel) error {
 
 // LoadSession loads a session context by ID.
 func LoadSession(sessionID string) (SessionModel, error) {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	return loadSessionLocked(sessionID)
+}
+
+func loadSessionLocked(sessionID string) (SessionModel, error) {
 	if sessionID == "" {
 		sessionID = "default"
 	}
@@ -114,6 +129,12 @@ func LoadSession(sessionID string) (SessionModel, error) {
 // AppendNote appends a human-readable dated note to context/<session>.md.
 // Notes are strictly append-only: corrections are added as new notes, never in-place edits.
 func AppendNote(sessionID string, note NoteEntry) error {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	return appendNoteLocked(sessionID, note)
+}
+
+func appendNoteLocked(sessionID string, note NoteEntry) error {
 	if sessionID == "" {
 		sessionID = "default"
 	}
@@ -237,6 +258,8 @@ func ParseNotes(md string) []NoteEntry {
 // It updates SessionModel.Takeaway in machine state context/<session>.json and
 // appends a final closeout note into context/<session>.md (strictly append-only).
 func CloseoutSession(sessionID string, takeaway string) error {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
 	if sessionID == "" {
 		sessionID = "default"
 	}
@@ -269,12 +292,12 @@ func CloseoutSession(sessionID string, takeaway string) error {
 	}
 
 	// 1. Update machine state
-	sc, err := LoadSession(sessionID)
+	sc, err := loadSessionLocked(sessionID)
 	if err != nil {
 		sc = SessionModel{SessionID: sessionID}
 	}
 	sc.Takeaway = takeaway
-	if err := SaveSession(sc); err != nil {
+	if err := saveSessionLocked(sc); err != nil {
 		return err
 	}
 
@@ -285,7 +308,7 @@ func CloseoutSession(sessionID string, takeaway string) error {
 		Action:    "done",
 		Summary:   fmt.Sprintf("Close-out Takeaway: %s", takeaway),
 	}
-	return AppendNote(sessionID, closeoutNote)
+	return appendNoteLocked(sessionID, closeoutNote)
 }
 
 // RecordAction updates structured machine state and appends a narrative note in tandem.

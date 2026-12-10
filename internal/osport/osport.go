@@ -9,6 +9,7 @@ package osport
 import (
 	"io"
 	"os"
+	"os/exec"
 )
 
 // BrowserDef describes where a browser's executable and user-data directory
@@ -19,6 +20,61 @@ type BrowserDef struct {
 	Exes    []string // candidate executable paths, most-specific first
 	DataDir string   // user-data directory ("User Data" on Chromium)
 	Inspect string   // URL where user enables remote debugging
+}
+
+// StepItem represents a single step in the overlay's live progress checklist.
+type StepItem struct {
+	Label  string `json:"label"`
+	Status string `json:"status"` // "pending", "active", "done", "error"
+}
+
+// TabSummary describes an open browser tab for the overlay's tab switcher.
+type TabSummary struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+// PromptResult represents a live progress update or final outcome from OnPrompt.
+type PromptResult struct {
+	Kind       string       `json:"kind"` // "working", "done", "cached", "needs_context", "guardrail", "error"
+	Title      string       `json:"title"`
+	Detail     string       `json:"detail"`
+	ActiveTab  string       `json:"active_tab,omitempty"`
+	ActiveURL  string       `json:"active_url,omitempty"`
+	ToolEvent  string       `json:"tool_event,omitempty"`
+	Origin     string       `json:"origin,omitempty"`
+	BlockedCap string       `json:"blocked_cap,omitempty"`
+	Steps      []StepItem   `json:"steps,omitempty"`
+	Tabs       []TabSummary `json:"tabs,omitempty"`
+}
+
+// OverlayPrompt configures the non-blocking desktop overlay asking the user
+// whether to bring a background browser window to the front, or submit a
+// follow-up prompt directly from the command bar.
+type OverlayPrompt struct {
+	ProfileDir       string
+	Browser          string // e.g. "Google Chrome"
+	Title            string // short heading, e.g. "Chrome is ready in background"
+	Subtitle         string // e.g. "Click Show to bring to top, or open from taskbar."
+	Urgent           bool   // false = subtle accent (launch), true = amber accent (CAPTCHA / review)
+	Origin           string
+	BlockedCap       string
+	OnPrompt         func(prompt string, onProgress func(res PromptResult)) PromptResult
+	OnCancel         func()
+	OnSwitchTab      func(tabID string)
+	OnApproveOnce    func(origin, cap string)
+	OnApproveAlways  func(origin, cap string)
+	OnSaveProfile    func(jsonStr string) error
+	OnGetProfile     func() string
+	OnRequestPreview func() string
+	OnListTabs       func() []TabSummary
+	OnOpenURL        func(rawURL string)
+	OnCloseTab       func(tabID string) error
+	OnReset          func()
+	OnListMacros     func() []string
+	OnRunMacro       func(name string, onProgress func(res PromptResult)) PromptResult
+	OnBatchCSV       func(name, content, goal string, onProgress func(res PromptResult)) PromptResult
 }
 
 // Platform abstracts every host-specific operation bxw relies on.
@@ -52,8 +108,10 @@ type Platform interface {
 	RunDir() string
 	// StateDir is where per-browser tab state and ref baselines are stored.
 	StateDir(browser string) string
-	// CacheDir is where content-addressed blobs (screenshots, html) are cached.
+	// CacheDir is where content-addressed blobs (snapshots, html) are cached.
 	CacheDir() string
+	// ScreenshotsDir is where PNG screenshots are saved (e.g. OS Screenshots/bxw).
+	ScreenshotsDir() string
 	// LogsDir is where daemon logs are stored.
 	LogsDir() string
 	// HistoryDir is where per-browser audit navigation logs are appended.
@@ -84,6 +142,31 @@ type Platform interface {
 	// the next launch starts fresh instead of colliding with Chromium's
 	// single-instance lock (which silently drops --remote-debugging-port).
 	KillByProfileDir(profileDir string) (killed int, err error)
+
+	// FocusProfileWindow finds the visible top-level browser window for profileDir
+	// and brings it to the very top of the Z-order. Returns true if a window was found.
+	FocusProfileWindow(profileDir string) bool
+	// PromptWindowOverlay displays (or updates in-place) a non-blocking, no-activate
+	// floating prompt in the bottom-right work area. Clicking Show calls FocusProfileWindow.
+	// Safe no-op if the profile window is already in the foreground.
+	PromptWindowOverlay(req OverlayPrompt)
+	// DismissOverlay closes any active overlay prompt for profileDir.
+	DismissOverlay(profileDir string)
+	// SetOverlayActiveTab updates the active-tab label and URL shown in the overlay.
+	SetOverlayActiveTab(profileDir, tabLabel, tabURL string)
+	// SendProfileWindowToBack pushes the browser window behind the IDE without destroying it.
+	SendProfileWindowToBack(profileDir string) bool
+	// TileProfileAndOverlay snaps the browser to the left 72% and overlay to the right 28%.
+	TileProfileAndOverlay(profileDir string) bool
+	// SetOverlayAlwaysOnTop toggles HWND_TOPMOST on the overlay window.
+	SetOverlayAlwaysOnTop(profileDir string, onTop bool)
+	// IsInteractiveDesktop reports whether the current process is running on an
+	// interactive desktop (e.g. "Default" on Windows, always true on macOS/Linux).
+	IsInteractiveDesktop() (desktopName string, ok bool)
+	// CopyText copies s to the host clipboard (best-effort; no-op where unsupported).
+	CopyText(s string) error
+	// HideCmdWindow configures cmd so it does not flash a console window when run.
+	HideCmdWindow(cmd *exec.Cmd)
 }
 
 // Current returns the platform adapter for this build's GOOS.

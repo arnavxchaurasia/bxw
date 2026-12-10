@@ -347,6 +347,7 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 	if config.IsFollowEnabled() {
 		_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: newTargetID})
 	}
+	d.highlightActiveTab(tab.ID, tab.Title, tab.URL)
 
 	return tab, nil
 }

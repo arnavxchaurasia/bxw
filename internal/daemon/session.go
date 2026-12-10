@@ -319,6 +319,13 @@ func (sess *tabSession) ensureAlive(ctx context.Context) error {
 	if sess.d == nil {
 		return exit.New(exit.Upstream, "connection closed and daemon backpointer missing: %v", sess.conn.closeErr)
 	}
+	if sess.d.stop != nil {
+		select {
+		case <-sess.d.stop:
+			return exit.New(exit.Upstream, "daemon stopping")
+		default:
+		}
+	}
 
 	browserName := sess.d.br.Name
 	tabID := sess.id
@@ -499,8 +506,10 @@ func (sess *tabSession) selector(ctx context.Context, el string) (string, error)
 	}
 
 	// 1. Navigation invalidates all refs.
-	if sess.refLoader != "" && sess.loaderID(ctx) != sess.refLoader {
-		return "", exit.New(exit.User, "%s is from a previous page (it navigated): run bxw snapshot %s again", el, sess.id)
+	if sess.refLoader != "" {
+		if cur := sess.loaderID(ctx); cur != "" && cur != sess.refLoader {
+			return "", exit.New(exit.User, "%s is from a previous page (it navigated): run bxw snapshot %s again", el, sess.id)
+		}
 	}
 
 	// 2. Fast path: the recorded backend node is still live.
