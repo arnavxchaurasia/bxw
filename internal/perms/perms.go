@@ -21,6 +21,8 @@ const (
 	CapEnterCredentials = "enter_credentials"
 	CapCrossOriginNav   = "cross_origin_nav"
 	CapNoRedact         = "no_redact"
+	CapEval             = "eval"
+	CapRawCDP           = "raw_cdp"
 )
 
 // State constants.
@@ -83,11 +85,44 @@ func NormalizeOrigin(rawURL string) string {
 // IsGated reports whether a capability is gated by risk policies.
 func IsGated(capability string) bool {
 	switch strings.ToLower(capability) {
-	case CapFormSubmit, CapPurchase, CapDelete, CapDownload, CapEnterCredentials, CapCrossOriginNav, CapNoRedact:
+	case CapFormSubmit, CapPurchase, CapDelete, CapDownload, CapEnterCredentials, CapCrossOriginNav, CapNoRedact, CapEval, CapRawCDP:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsHardGuardrail reports whether a capability ALWAYS requires explicit human
+// confirmation, even in --auto mode (§4.1).
+func IsHardGuardrail(capability string) bool {
+	switch strings.ToLower(capability) {
+	case CapFormSubmit, CapPurchase, CapDelete, CapEnterCredentials, CapEval, CapRawCDP:
+		return true
+	default:
+		return false
+	}
+}
+
+// AutoModeAllowed reports whether --auto mode may grant a scoped session elevation
+// for capability (soft guardrails only; hard guardrails are never auto-granted).
+func AutoModeAllowed(capability string) bool {
+	return IsGated(capability) && !IsHardGuardrail(capability)
+}
+
+// SoftCapabilities returns the gated capabilities that are not hard guardrails,
+// i.e. the ones a "trust all sites" / auto-accept mode may blanket-grant.
+func SoftCapabilities() []string {
+	all := []string{
+		CapFormSubmit, CapPurchase, CapDelete, CapDownload,
+		CapEnterCredentials, CapCrossOriginNav, CapNoRedact, CapEval, CapRawCDP,
+	}
+	var out []string
+	for _, c := range all {
+		if AutoModeAllowed(c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // Check evaluates whether a capability is granted for an origin.

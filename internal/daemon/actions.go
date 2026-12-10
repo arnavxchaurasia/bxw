@@ -5,20 +5,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/accessibility"
+	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 
+	"bxw/internal/applicant"
 	"bxw/internal/cache"
 	"bxw/internal/config"
 	"bxw/internal/contextmgr"
 	"bxw/internal/exit"
 	"bxw/internal/history"
+	"bxw/internal/osport"
+	"bxw/internal/perms"
+	"bxw/internal/safety"
 )
 
 // ActResult describes what an action performed and whether navigation or dialogs occurred.
@@ -33,9 +45,13 @@ type ActResult struct {
 	Delta        string   `json:"delta,omitempty"`
 	RawDiff      string   `json:"raw_diff,omitempty"`
 	DiffBlob     string   `json:"diff_blob,omitempty"`
+	Hint         string   `json:"hint,omitempty"`
 }
 
 func (r ActResult) TerseSummary(action string) string {
+	if r.Hint != "" {
+		return fmt.Sprintf("%s -> %s [%s]", action, r.URL, r.Hint)
+	}
 	if r.Delta != "" {
 		return fmt.Sprintf("%s -> %s", action, r.Delta)
 	}
@@ -52,6 +68,9 @@ func (r ActResult) TerseSummary(action string) string {
 }
 
 func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.Context, sess *tabSession) error) (ActResult, error) {
+	if err := d.checkRateLimit(); err != nil {
+		return ActResult{}, err
+	}
 	sess, err := d.tabSession(tabID)
 	if err != nil {
 		return ActResult{}, err
@@ -94,6 +113,14 @@ func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.
 	ctx, cancel := context.WithTimeout(actx, timeout)
 	defer cancel()
 
+	d.mu.Lock()
+	headless := d.headless
+	d.mu.Unlock()
+	if !headless {
+		SetTabWorkingVisual(ctx, sess.conn, true, "working")
+		defer d.scheduleClearWorkingVisual(sess)
+	}
+
 	err = fn(ctx, sess)
 	if errors.Is(context.Cause(actx), errDialog) {
 		return ActResult{Dialog: sess.pendingDialog()}, nil
@@ -115,14 +142,46 @@ func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.
 	if config.IsFollowEnabled() {
 		_, _ = cdp.Call(ctx, sess.conn, page.BringToFront, cdp.Empty{})
 	}
+	d.highlightActiveTab(tabID, r.Title, r.URL)
 
 	// Check post-action node changes against stored baseline
 	if base, err := LoadTabState(d.br.Name, tabID); err == nil && len(base.Nodes) > 0 {
 		tree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{})
 		if err == nil {
 			nodes, refs, descs := buildSnapshot(tree.Nodes)
+			if ft, fErr := cdp.Call(ctx, sess.conn, page.GetFrameTree, cdp.Empty{}); fErr == nil && ft.FrameTree != nil {
+				var childFrames []cdp.FrameID
+				var collectFrames func(ftNode *page.FrameTree)
+				collectFrames = func(ftNode *page.FrameTree) {
+					if ftNode == nil {
+						return
+					}
+					for _, ch := range ftNode.ChildFrames {
+						if ch != nil && ch.Frame != nil {
+							childFrames = append(childFrames, ch.Frame.ID)
+							collectFrames(ch)
+						}
+					}
+				}
+				collectFrames(ft.FrameTree)
+				for _, fid := range childFrames {
+					if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
+						fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
+						nodes = append(nodes, fn...)
+						for k, v := range fr {
+							refs[k] = v
+						}
+						for k, v := range fd {
+							descs[k] = v
+						}
+					}
+				}
+			}
 			sess.refs = refs
 			sess.refDescs = descs
+			if cur := sess.loaderID(actx); cur != "" {
+				sess.refLoader = cur
+			}
 			rawDiff, changedCount := DiffSnapshots(base.Nodes, nodes)
 			r.ChangedNodes = changedCount
 			r.RawDiff = rawDiff
@@ -161,6 +220,7 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 	if err != nil {
 		return Snapshot{}, err
 	}
+	d.setActiveTabID(sess.id)
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
@@ -177,6 +237,34 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 	}
 
 	nodes, refs, descs := buildSnapshot(tree.Nodes)
+	if ft, fErr := cdp.Call(ctx, sess.conn, page.GetFrameTree, cdp.Empty{}); fErr == nil && ft.FrameTree != nil {
+		var childFrames []cdp.FrameID
+		var collectFrames func(ftNode *page.FrameTree)
+		collectFrames = func(ftNode *page.FrameTree) {
+			if ftNode == nil {
+				return
+			}
+			for _, ch := range ftNode.ChildFrames {
+				if ch != nil && ch.Frame != nil {
+					childFrames = append(childFrames, ch.Frame.ID)
+					collectFrames(ch)
+				}
+			}
+		}
+		collectFrames(ft.FrameTree)
+		for _, fid := range childFrames {
+			if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
+				fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
+				nodes = append(nodes, fn...)
+				for k, v := range fr {
+					refs[k] = v
+				}
+				for k, v := range fd {
+					descs[k] = v
+				}
+			}
+		}
+	}
 	sess.refs = refs
 	sess.refDescs = descs
 	sess.refLoader = sess.loaderID(ctx)
@@ -265,7 +353,216 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 		_ = contextmgr.SaveSession(sc)
 	}
 
+	d.maybePromptCaptcha(url, title, nodes)
+	d.highlightActiveTab(tabID, title, url)
+	d.mu.Lock()
+	headlessSnap := d.headless
+	d.mu.Unlock()
+	if !headlessSnap {
+		SetTabWorkingVisual(ctx, sess.conn, true, "snapshot")
+		d.scheduleClearWorkingVisual(sess)
+	}
+
 	return snap, nil
+}
+
+func (d *Daemon) highlightActiveTab(tabID, title, rawURL string) {
+	d.setActiveTabID(tabID)
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	d.mu.Unlock()
+	if headless {
+		return
+	}
+	if tabID != "" && config.IsFollowEnabled() && !isDispatchActive() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if bconn, err := d.browserConn(ctx); err == nil {
+			_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: target.ID(tabID)})
+			_ = bconn.Close()
+		}
+		cancel()
+	}
+	if profileDir != "" {
+		osport.Current().SetOverlayActiveTab(profileDir, shortTabLabel(title, rawURL), rawURL)
+	}
+}
+
+func (d *Daemon) switchToTab(tabID, title, rawURL string) {
+	d.setActiveTabID(tabID)
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	d.mu.Unlock()
+	if headless {
+		return
+	}
+	if tabID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if bconn, err := d.browserConn(ctx); err == nil {
+			_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: target.ID(tabID)})
+			_ = bconn.Close()
+		}
+		cancel()
+	}
+	if profileDir != "" {
+		osport.Current().SetOverlayActiveTab(profileDir, shortTabLabel(title, rawURL), rawURL)
+	}
+}
+
+func shortTabLabel(title, rawURL string) string {
+	host := ""
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		host = strings.TrimPrefix(u.Host, "www.")
+	}
+	t := strings.TrimSpace(title)
+	if len([]rune(t)) > 36 {
+		t = string([]rune(t)[:36]) + "…"
+	}
+	switch {
+	case host != "" && t != "":
+		return host + " — " + t
+	case host != "":
+		return host
+	default:
+		return t
+	}
+}
+
+var (
+	benignClickRe = regexp.MustCompile(`(?i)\b(remove filter|remove tag|remove chip|clear filter|delete draft|confirm email|confirm password|subscribe to newsletter)\b`)
+	deleteClickRe = regexp.MustCompile(`(?i)\b(delete|remove|destroy|close account|deactivate account|delete account|revoke|purge|terminate|cancel subscription|unsubscribe all|disable 2fa|remove 2fa|transfer ownership|reset password|change password)\b`)
+	buyClickRe    = regexp.MustCompile(`(?i)\b(buy|purchase|place order|checkout|pay now|confirm payment|transfer|subscribe|upgrade plan|complete order|send money|wire|authorize payment|confirm order|donate)\b`)
+	submitClickRe = regexp.MustCompile(`(?i)\b(submit|apply now|send application|submit application|confirm|send message|send email|post comment|publish|send invite|authorize|allow access|grant access|connect account)\b`)
+)
+
+func highRiskClickCapability(name string) string {
+	if benignClickRe.MatchString(name) {
+		return ""
+	}
+	if deleteClickRe.MatchString(name) {
+		return perms.CapDelete
+	}
+	if buyClickRe.MatchString(name) {
+		return perms.CapPurchase
+	}
+	if submitClickRe.MatchString(name) {
+		return perms.CapFormSubmit
+	}
+	return ""
+}
+
+func (d *Daemon) maybePromptCaptcha(curURL, title string, nodes []SnapNode) {
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	lastURL := d.lastPromptURL
+	lastAt := d.lastPromptAt
+	d.mu.Unlock()
+	if headless || profileDir == "" {
+		return
+	}
+	if curURL == lastURL && time.Since(lastAt) < 60*time.Second {
+		return
+	}
+
+	detected := containsCaptchaSignal(curURL) || containsCaptchaSignal(title)
+	if !detected {
+		limit := len(nodes)
+		if limit > 40 {
+			limit = 40
+		}
+		for _, n := range nodes[:limit] {
+			if containsCaptchaSignal(n.Name) {
+				detected = true
+				break
+			}
+		}
+	}
+	if !detected {
+		return
+	}
+
+	d.mu.Lock()
+	d.lastPromptURL = curURL
+	d.lastPromptAt = time.Now()
+	d.mu.Unlock()
+
+	osport.Current().PromptWindowOverlay(d.buildOverlayPrompt(
+		profileDir,
+		"CAPTCHA / review needed",
+		"Click Show to solve it in "+d.br.Label,
+		true,
+	))
+}
+
+func (d *Daemon) scheduleClearWorkingVisual(sess *tabSession) {
+	if sess == nil || sess.conn == nil {
+		return
+	}
+	time.AfterFunc(1500*time.Millisecond, func() {
+		convMu.Lock()
+		busy := dispatchActive
+		convMu.Unlock()
+		if busy {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		SetTabWorkingVisual(ctx, sess.conn, false, "")
+	})
+}
+
+func isSavedApplicantResume(path string) bool {
+	p, err := applicant.Load()
+	if err != nil || p == nil {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	match := func(cand string) bool {
+		if cand == "" {
+			return false
+		}
+		cabs, err := filepath.Abs(cand)
+		return err == nil && strings.EqualFold(abs, cabs)
+	}
+	if match(p.Links.ResumePath) {
+		return true
+	}
+	for _, rp := range p.RolePitches {
+		if match(rp.ResumePath) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTempUploadPath(p string) bool {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	tmp, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(abs), strings.ToLower(tmp))
+}
+
+func containsCaptchaSignal(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, kw := range []string{"verify you are human", "recaptcha", "hcaptcha", "cloudflare", "turnstile", "captcha"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) (QueryResult, error) {
@@ -289,6 +586,34 @@ func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) 
 	}
 
 	nodes, refs, descs := buildSnapshot(tree.Nodes)
+	if ft, fErr := cdp.Call(ctx, sess.conn, page.GetFrameTree, cdp.Empty{}); fErr == nil && ft.FrameTree != nil {
+		var childFrames []cdp.FrameID
+		var collectFrames func(ftNode *page.FrameTree)
+		collectFrames = func(ftNode *page.FrameTree) {
+			if ftNode == nil {
+				return
+			}
+			for _, ch := range ftNode.ChildFrames {
+				if ch != nil && ch.Frame != nil {
+					childFrames = append(childFrames, ch.Frame.ID)
+					collectFrames(ch)
+				}
+			}
+		}
+		collectFrames(ft.FrameTree)
+		for _, fid := range childFrames {
+			if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
+				fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
+				nodes = append(nodes, fn...)
+				for k, v := range fr {
+					refs[k] = v
+				}
+				for k, v := range fd {
+					descs[k] = v
+				}
+			}
+		}
+	}
 	sess.refs = refs
 	sess.refDescs = descs
 	sess.refLoader = sess.loaderID(ctx)
@@ -301,6 +626,81 @@ func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) 
 }
 
 // waitActionable verifies an element is attached, visible, stable, and enabled (Playwright-style actionability).
+const resolveElementJS = `((s) => {
+	const allDocs = () => {
+		const docs = [document];
+		const walk = (d) => {
+			try {
+				for (const f of d.querySelectorAll('iframe,frame')) {
+					try {
+						if (f.contentDocument && !docs.includes(f.contentDocument)) {
+							docs.push(f.contentDocument);
+							walk(f.contentDocument);
+						}
+					} catch (_) {}
+				}
+			} catch (_) {}
+		};
+		walk(document);
+		return docs;
+	};
+	const queryAll = (sel) => {
+		const out = [];
+		for (const d of allDocs()) {
+			try {
+				for (const e of d.querySelectorAll(sel)) out.push(e);
+			} catch (_) {}
+		}
+		return out;
+	};
+	const isVis = (e) => {
+		if (!e || !e.isConnected) return false;
+		const win = (e.ownerDocument && e.ownerDocument.defaultView) || window;
+		const st = win.getComputedStyle(e);
+		if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+		const r = e.getBoundingClientRect();
+		return r.width > 0 && r.height > 0;
+	};
+	const pickBest = (list) => {
+		const arr = Array.from(list || []);
+		if (!arr.length) return null;
+		const vis = arr.filter(isVis);
+		if (vis.length) {
+			const inModal = vis.filter(e => e.closest('[role="dialog"],[aria-modal="true"],dialog[open]'));
+			return inModal.length ? inModal[inModal.length - 1] : vis[0];
+		}
+		return arr[0];
+	};
+	const norm = (t) => (t || "").replace(/\s+/g, " ").trim().toLowerCase();
+	if (s.startsWith("text=")) {
+		const needle = norm(s.slice(5).replace(/^["']|["']$/g, ""));
+		const cands = queryAll('button,a,[role="button"],input[type="submit"],input[type="button"],[role="menuitem"],[role="tab"],label,span,div');
+		const exact = [], sub = [];
+		for (const e of cands) {
+			const txt = norm(e.innerText || e.value || e.getAttribute("aria-label"));
+			if (!txt) continue;
+			if (txt === needle) exact.push(e);
+			else if (txt.includes(needle)) sub.push(e);
+		}
+		return pickBest(exact.length ? exact : sub);
+	}
+	const m = s.match(/^(.*):has-text\((["'])(.*?)\2\)\s*$/);
+	if (m) {
+		const base = m[1].trim() || "*";
+		const needle = norm(m[3]);
+		const list = queryAll(base).filter(e => {
+			const txt = norm(e.innerText || e.value || e.getAttribute("aria-label"));
+			return txt.includes(needle);
+		});
+		return pickBest(list);
+	}
+	return pickBest(queryAll(s));
+})`
+
+func resolveElExpr(quotedSel []byte) string {
+	return fmt.Sprintf("(%s(%s))", resolveElementJS, string(quotedSel))
+}
+
 func waitActionable(ctx context.Context, sess *tabSession, el string, timeout time.Duration) error {
 	sel, err := sess.selector(ctx, el)
 	if err != nil {
@@ -308,7 +708,7 @@ func waitActionable(ctx context.Context, sess *tabSession, el string, timeout ti
 	}
 	q, _ := json.Marshal(sel)
 	script := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return {ok: false, reason: "not attached to DOM"};
 		const r = el.getBoundingClientRect();
 		const style = window.getComputedStyle(el);
@@ -322,12 +722,13 @@ func waitActionable(ctx context.Context, sess *tabSession, el string, timeout ti
 			return {ok: false, reason: "element is disabled"};
 		}
 		return {ok: true};
-	})()`, q)
+	})()`, resolveElExpr(q))
 
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
 	var lastReason string
+	var disabledSince time.Time
 	for {
 		var res struct {
 			OK     bool   `json:"ok"`
@@ -337,6 +738,15 @@ func waitActionable(ctx context.Context, sess *tabSession, el string, timeout ti
 			return nil
 		} else if err == nil {
 			lastReason = res.Reason
+			if res.Reason == "element is disabled" {
+				if disabledSince.IsZero() {
+					disabledSince = time.Now()
+				} else if time.Since(disabledSince) > 5*time.Second {
+					return exit.New(exit.User, "element %q is disabled — missing required field or broken modal", el)
+				}
+			} else {
+				disabledSince = time.Time{}
+			}
 		}
 
 		select {
@@ -358,12 +768,21 @@ func center(ctx context.Context, sess *tabSession, el string, timeout time.Durat
 
 	q, _ := json.Marshal(sel)
 	script := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return null;
 		el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
 		const r = el.getBoundingClientRect();
-		return [r.x + r.width / 2, r.y + r.height / 2];
-	})()`, q)
+		let x = r.x + r.width / 2;
+		let y = r.y + r.height / 2;
+		let win = el.ownerDocument && el.ownerDocument.defaultView;
+		while (win && win !== window && win.frameElement) {
+			const fr = win.frameElement.getBoundingClientRect();
+			x += fr.left;
+			y += fr.top;
+			win = win.parent;
+		}
+		return [x, y];
+	})()`, resolveElExpr(q))
 
 	var xy []float64
 	if err := sess.eval(ctx, script, &xy); err != nil {
@@ -390,6 +809,44 @@ func moveMouse(ctx context.Context, sess *tabSession, el string, timeout time.Du
 		return 0, 0, err
 	}
 	return x, y, nil
+}
+
+func (d *Daemon) dryRunPreview(action, tabID, el string, timeout time.Duration) (map[string]any, error) {
+	sess, err := d.tabSession(tabID)
+	if err != nil {
+		return nil, err
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	curURL, curTitle := sess.location(ctx)
+	target := map[string]any{
+		"selector": el,
+	}
+	if refPattern.MatchString(el) {
+		if bid, ok := sess.refs[el]; ok {
+			target["backend_node_id"] = bid
+		}
+		if desc, ok := sess.refDescs[el]; ok {
+			target["role"] = desc.Role
+			target["name"] = desc.Name
+		}
+	}
+	if x, y, err := center(ctx, sess, el, timeout); err == nil {
+		target["center_x"] = x
+		target["center_y"] = y
+	}
+	return map[string]any{
+		"dry_run": true,
+		"action":  action,
+		"origin":  perms.NormalizeOrigin(curURL),
+		"url":     curURL,
+		"title":   curTitle,
+		"target":  target,
+	}, nil
 }
 
 func (d *Daemon) hover(tabID, el string, timeout time.Duration) (ActResult, error) {
@@ -471,11 +928,24 @@ func (d *Daemon) upload(tabID, el string, paths []string, timeout time.Duration)
 	if len(paths) == 0 {
 		return ActResult{}, exit.New(exit.Validation, "upload requires at least one file path")
 	}
+	for _, p := range paths {
+		if err := safety.ValidateUploadPath(p); err != nil {
+			return ActResult{}, err
+		}
+		if !isSavedApplicantResume(p) && !isTempUploadPath(p) {
+			if tab, err := d.findTab(tabID); err == nil {
+				if !d.waitForInteractiveApproval(context.Background(), tab.URL, "Blocked file upload", fmt.Sprintf("Blocked %s upload (%s) on %s", perms.CapFormSubmit, filepath.Base(p), perms.NormalizeOrigin(tab.URL)), perms.CapFormSubmit) {
+					return ActResult{}, exit.New(exit.Permission, "upload of non-resume file %q requires %s permission on %s", filepath.Base(p), perms.CapFormSubmit, perms.NormalizeOrigin(tab.URL))
+				}
+			}
+		}
+	}
 
 	return d.actOn(tabID, timeout, func(ctx context.Context, sess *tabSession) error {
 		if refPattern.MatchString(el) {
 			backend, ok := sess.refs[el]
-			if !ok || (sess.refLoader != "" && sess.loaderID(ctx) != sess.refLoader) {
+			cur := sess.loaderID(ctx)
+			if !ok || (sess.refLoader != "" && cur != "" && cur != sess.refLoader) {
 				return exit.New(exit.User, "%s is not in this tab's latest snapshot: run bxw snapshot %s again", el, sess.id)
 			}
 			_, err := cdp.Call(ctx, sess.conn, dom.SetFileInputFiles, dom.SetFileInputFilesParams{
@@ -485,28 +955,154 @@ func (d *Daemon) upload(tabID, el string, paths []string, timeout time.Duration)
 			return err
 		}
 
-		doc, err := cdp.Call(ctx, sess.conn, dom.GetDocument, dom.GetDocumentParams{})
-		if err != nil || doc.Root == nil {
-			return exit.New(exit.Upstream, "get document: %v", err)
+		sel, err := sess.selector(ctx, el)
+		if err != nil {
+			return err
 		}
-		res, err := cdp.Call(ctx, sess.conn, dom.QuerySelector, dom.QuerySelectorParams{
-			NodeID:   doc.Root.NodeID,
-			Selector: el,
+		q, _ := json.Marshal(sel)
+		retByVal := false
+		evalRes, err := cdp.Call(ctx, sess.conn, runtime.Evaluate, runtime.EvaluateParams{
+			Expression:    resolveElExpr(q),
+			ReturnByValue: &retByVal,
 		})
-		if err != nil || res.NodeID == 0 {
+		if err != nil || evalRes.Result == nil || evalRes.Result.ObjectID == "" {
+			return exit.New(exit.User, "no element matches selector %q", el)
+		}
+		_, _ = cdp.Call(ctx, sess.conn, dom.GetDocument, dom.GetDocumentParams{})
+		reqNode, err := cdp.Call(ctx, sess.conn, dom.RequestNode, dom.RequestNodeParams{
+			ObjectID: evalRes.Result.ObjectID,
+		})
+		if err != nil || reqNode.NodeID == 0 {
 			return exit.New(exit.User, "no element matches selector %q", el)
 		}
 
 		_, err = cdp.Call(ctx, sess.conn, dom.SetFileInputFiles, dom.SetFileInputFilesParams{
 			Files:  paths,
-			NodeID: res.NodeID,
+			NodeID: reqNode.NodeID,
 		})
 		return err
 	})
 }
 
+func (d *Daemon) promptPermissionBlocked(curURL, title, subtitle, capReq string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	d.mu.Unlock()
+	if !headless && profileDir != "" {
+		pr := d.buildOverlayPrompt(profileDir, title, subtitle, true)
+		pr.Origin = perms.NormalizeOrigin(curURL)
+		pr.BlockedCap = capReq
+		osport.Current().PromptWindowOverlay(pr)
+	}
+}
+
+func (d *Daemon) waitForInteractiveApproval(ctx context.Context, curURL, title, subtitle, capReq string) bool {
+	if allowed, _ := perms.Default().Check(curURL, capReq); allowed {
+		return true
+	}
+	d.promptPermissionBlocked(curURL, title, subtitle, capReq)
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	d.mu.Unlock()
+	if headless || profileDir == "" {
+		return false
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			return false
+		case <-ticker.C:
+			if allowed, _ := perms.Default().Check(curURL, capReq); allowed {
+				return true
+			}
+		}
+	}
+}
+
+func (d *Daemon) checkHighRiskClick(ctx context.Context, sess *tabSession, label string) error {
+	capReq := highRiskClickCapability(label)
+	if capReq == "" {
+		return nil
+	}
+	curURL, _ := sess.location(ctx)
+	if !d.waitForInteractiveApproval(
+		ctx,
+		curURL,
+		"Blocked high-risk action",
+		fmt.Sprintf("Blocked %s click (%q) on %s", capReq, label, perms.NormalizeOrigin(curURL)),
+		capReq,
+	) {
+		return exit.New(exit.Permission, "blocked %s click on %q (%s): run bxw perms grant %s %s", capReq, label, perms.NormalizeOrigin(curURL), perms.NormalizeOrigin(curURL), capReq)
+	}
+	return nil
+}
+
+func (d *Daemon) checkSensitiveInput(ctx context.Context, sess *tabSession, elExpr, actionName string) error {
+	var sensitiveKind string
+	_ = sess.eval(ctx, fmt.Sprintf(`(el => {
+		if (!el || el.tagName !== "INPUT") return "";
+		const t = (el.type || "").toLowerCase();
+		const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+		if (t === "password" || ["current-password", "new-password"].includes(ac)) return "password";
+		if (["cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year"].includes(ac)) return "payment";
+		const meta = ((el.name || "") + " " + (el.id || "") + " " + (el.placeholder || "") + " " + (el.getAttribute("aria-label") || "")).toLowerCase();
+		if (/(card.?number|\bcvv\b|\bcvc\b|security.?code)/.test(meta)) return "payment";
+		if (/(\bssn\b|social.?security|routing.?number|\biban\b|bank.?account)/.test(meta)) return "financial_id";
+		return "";
+	})(%s)`, elExpr), &sensitiveKind)
+	if sensitiveKind == "" {
+		return nil
+	}
+	capReq := perms.CapEnterCredentials
+	if sensitiveKind == "payment" {
+		capReq = perms.CapPurchase
+	}
+	curURL, _ := sess.location(ctx)
+	title := "Blocked sensitive field entry"
+	if sensitiveKind == "password" {
+		title = "Blocked password entry"
+	}
+	if !d.waitForInteractiveApproval(
+		ctx,
+		curURL,
+		title,
+		fmt.Sprintf("Blocked %s (%s) on %s", capReq, sensitiveKind, perms.NormalizeOrigin(curURL)),
+		capReq,
+	) {
+		return exit.New(exit.Permission, "blocked %s %s (%s) on %s: run bxw perms grant %s %s", capReq, actionName, sensitiveKind, perms.NormalizeOrigin(curURL), perms.NormalizeOrigin(curURL), capReq)
+	}
+	return nil
+}
+
 func (d *Daemon) click(tabID, el string, double, wait bool, timeout time.Duration) (ActResult, error) {
 	return d.actOn(tabID, timeout, func(ctx context.Context, sess *tabSession) error {
+		if refPattern.MatchString(el) {
+			if desc, ok := sess.refDescs[el]; ok {
+				if err := d.checkHighRiskClick(ctx, sess, desc.Name); err != nil {
+					return err
+				}
+			}
+		} else {
+			q, _ := json.Marshal(el)
+			var targetLabel string
+			_ = sess.eval(ctx, fmt.Sprintf(`(e => e ? (e.innerText || e.value || e.getAttribute("aria-label") || "") : "")(%s)`, resolveElExpr(q)), &targetLabel)
+			if err := d.checkHighRiskClick(ctx, sess, targetLabel); err != nil {
+				return err
+			}
+		}
 		if wait {
 			if err := waitActionable(ctx, sess, el, timeout); err != nil {
 				return err
@@ -515,6 +1111,12 @@ func (d *Daemon) click(tabID, el string, double, wait bool, timeout time.Duratio
 		x, y, err := moveMouse(ctx, sess, el, timeout)
 		if err != nil {
 			return err
+		}
+		d.mu.Lock()
+		hlClick := d.headless
+		d.mu.Unlock()
+		if !hlClick {
+			PulseElementSpotlight(ctx, sess.conn, x, y)
 		}
 
 		// Mouse press
@@ -586,6 +1188,16 @@ func (d *Daemon) fill(tabID string, pairs [][2]string, wait bool, timeout time.D
 	})
 }
 
+// FillFieldResult reports the readback outcome of filling one form field (P4/P5).
+type FillFieldResult struct {
+	Ref       string `json:"ref,omitempty"`
+	Label     string `json:"label,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Requested string `json:"requested"`
+	Actual    string `json:"actual"`
+	Status    string `json:"status"` // filled | noop | mismatch | not_found | skipped_user_value | unmapped
+}
+
 const fieldKindJS = `(el => {
 	if (!el) return "none";
 	if (el.tagName === "SELECT") return "select";
@@ -594,10 +1206,58 @@ const fieldKindJS = `(el => {
 		if (t === "checkbox" || t === "radio") return t;
 		if (["date", "time", "datetime-local", "month", "week", "color", "range"].includes(t)) return "picker";
 	}
-	const role = el.getAttribute("role");
+	const role = (el.getAttribute("role") || "").toLowerCase();
 	if (role === "checkbox" || role === "switch" || role === "radio") return "checkbox";
+	if (el.getAttribute("aria-multiselectable") === "true" || (el.closest && el.closest('[aria-multiselectable="true"], [data-tokeninput="true"]'))) return "tokeninput";
+	const ctrl = el.getAttribute("aria-controls");
+	const ctrlEl = ctrl ? (el.ownerDocument || document).getElementById(ctrl) : null;
+	if (role === "combobox" || el.getAttribute("aria-haspopup") === "listbox" || (ctrlEl && (ctrlEl.getAttribute("role") || "").toLowerCase() === "listbox") || (el.closest && el.closest('[role="combobox"]'))) return "combobox";
 	return "text";
-})(document.querySelector(%s))`
+})(%s)`
+
+const pickComboboxOptionJS = `((el, val) => {
+	if (!el) return {found: false, actual: ""};
+	const doc = el.ownerDocument || document;
+	const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+	const want = norm(val);
+	const isVis = e => {
+		if (!e || !e.isConnected) return false;
+		const st = window.getComputedStyle(e);
+		if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+		const r = e.getBoundingClientRect();
+		return r.width > 0 && r.height > 0;
+	};
+	let scope = null;
+	const ctrl = el.getAttribute("aria-controls");
+	if (ctrl) scope = doc.getElementById(ctrl);
+	let opts = scope ? Array.from(scope.querySelectorAll('[role="option"], option, li')) : [];
+	if (!opts.length) opts = Array.from(doc.querySelectorAll('[role="option"]')).filter(isVis);
+	if (!opts.length) opts = Array.from(doc.querySelectorAll('[role="listbox"] li, [role="listbox"] div[data-value]')).filter(isVis);
+	let match = opts.find(o => norm(o.innerText || o.textContent || o.getAttribute("data-value")) === want);
+	if (!match) match = opts.find(o => norm(o.innerText || o.textContent).startsWith(want));
+	if (!match) match = opts.find(o => norm(o.innerText || o.textContent).includes(want));
+	if (!match) return {found: false, actual: (el.value !== undefined ? el.value : el.innerText) || ""};
+	match.scrollIntoView({block: "nearest", behavior: "instant"});
+	match.click();
+	const actual = (el.value !== undefined && el.value !== "" ? el.value : (el.innerText || match.innerText || "")) || "";
+	return {found: true, actual: actual.trim()};
+})(%s, %s)`
+
+const readFieldValueJS = `(el => {
+	if (!el) return "";
+	if (el.tagName === "SELECT") {
+		const o = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+		return (o ? (o.text || o.value) : el.value) || "";
+	}
+	if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
+		return (el.checked === true) ? "true" : "false";
+	}
+	const role = (el.getAttribute("role") || "").toLowerCase();
+	if (role === "checkbox" || role === "switch" || role === "radio") {
+		return (el.getAttribute("aria-checked") === "true") ? "true" : "false";
+	}
+	return ((el.value !== undefined ? el.value : el.innerText) || "").trim();
+})(%s)`
 
 const selectOptionJS = `((el, v) => {
 	if (!el) return false;
@@ -607,7 +1267,7 @@ const selectOptionJS = `((el, v) => {
 	el.dispatchEvent(new Event("input", {bubbles: true}));
 	el.dispatchEvent(new Event("change", {bubbles: true}));
 	return true;
-})(document.querySelector(%s), %s)`
+})(%s, %s)`
 
 const fillPickerJS = `((el, v) => {
 	if (!el) return {ok: false, err: "element not found"};
@@ -623,9 +1283,9 @@ const fillPickerJS = `((el, v) => {
 	} catch (e) {
 		return {ok: false, err: e.message};
 	}
-})(document.querySelector(%s), %s)`
+})(%s, %s)`
 
-const checkedJS = `(el => el ? (el.checked === true || el.getAttribute("aria-checked") === "true") : false)(document.querySelector(%s))`
+const checkedJS = `(el => el ? (el.checked === true || el.getAttribute("aria-checked") === "true") : false)(%s)`
 
 func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout time.Duration) error {
 	sel, err := sess.selector(ctx, el)
@@ -634,12 +1294,17 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 	}
 
 	q, _ := json.Marshal(sel)
+	elExpr := resolveElExpr(q)
 	var kind string
-	if err := sess.eval(ctx, fmt.Sprintf(fieldKindJS, q), &kind); err != nil {
+	if err := sess.eval(ctx, fmt.Sprintf(fieldKindJS, elExpr), &kind); err != nil {
 		return exit.New(exit.Upstream, "fill %s: %v", el, err)
 	}
 	if kind == "none" {
 		return exit.New(exit.User, "no element matches %q", el)
+	}
+
+	if err := sess.d.checkSensitiveInput(ctx, sess, elExpr, "fill"); err != nil {
+		return err
 	}
 
 	switch kind {
@@ -650,7 +1315,7 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 			Val string `json:"val"`
 			Err string `json:"err"`
 		}
-		if err := sess.eval(ctx, fmt.Sprintf(fillPickerJS, q, v), &res); err != nil {
+		if err := sess.eval(ctx, fmt.Sprintf(fillPickerJS, elExpr, v), &res); err != nil {
 			return exit.New(exit.Upstream, "fill picker %s: %v", el, err)
 		}
 		if !res.OK {
@@ -661,7 +1326,7 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 	case "select":
 		v, _ := json.Marshal(value)
 		var ok bool
-		if err := sess.eval(ctx, fmt.Sprintf(selectOptionJS, q, v), &ok); err != nil {
+		if err := sess.eval(ctx, fmt.Sprintf(selectOptionJS, elExpr, v), &ok); err != nil {
 			return exit.New(exit.Upstream, "fill select %s: %v", el, err)
 		}
 		if !ok {
@@ -675,37 +1340,114 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 			return exit.New(exit.Validation, "%s is a %s: value must be 'true' or 'false'", el, kind)
 		}
 		var on bool
-		_ = sess.eval(ctx, fmt.Sprintf(checkedJS, q), &on)
+		_ = sess.eval(ctx, fmt.Sprintf(checkedJS, elExpr), &on)
 		if on == want {
 			return nil
 		}
-		// Click to toggle
-		x, y, err := center(ctx, sess, el, timeout)
-		if err != nil {
-			return err
+		// Click to toggle, then verify; fall back to associated <label> or el.click()
+		if x, y, err := center(ctx, sess, el, timeout); err == nil {
+			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+				Type:       input.DispatchMouseEventTypeMousePressed,
+				Button:     input.MouseButtonLeft,
+				Buttons:    1,
+				ClickCount: 1,
+				X:          x,
+				Y:          y,
+			})
+			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+				Type:       input.DispatchMouseEventTypeMouseReleased,
+				Button:     input.MouseButtonLeft,
+				Buttons:    0,
+				ClickCount: 1,
+				X:          x,
+				Y:          y,
+			})
 		}
-		_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMousePressed,
-			Button:     input.MouseButtonLeft,
-			Buttons:    1,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
-		_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMouseReleased,
-			Button:     input.MouseButtonLeft,
-			Buttons:    0,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
+		var after bool
+		_ = sess.eval(ctx, fmt.Sprintf(checkedJS, elExpr), &after)
+		if after != want {
+			fallbackJS := fmt.Sprintf(`((el) => {
+				if (!el) return;
+				const doc = el.ownerDocument || document;
+				let lbl = null;
+				if (el.id) {
+					try { lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]'); } catch (_) {}
+				}
+				if (!lbl && el.closest) lbl = el.closest('label');
+				if (lbl) lbl.click();
+			})(%s)`, elExpr)
+			_ = sess.eval(ctx, fallbackJS, nil)
+			_ = sess.eval(ctx, fmt.Sprintf(checkedJS, elExpr), &after)
+			if after != want {
+				_ = sess.eval(ctx, fmt.Sprintf(`((el) => { if (el) el.click(); })(%s)`, elExpr), nil)
+			}
+		}
+		return nil
+
+	case "combobox":
+		_ = sess.eval(ctx, fmt.Sprintf(`((el) => { if (el) { el.scrollIntoView({block:'center',behavior:'instant'}); el.click(); el.focus(); } })(%s)`, elExpr), nil)
+		time.Sleep(80 * time.Millisecond)
+		v, _ := json.Marshal(value)
+		var cbRes struct {
+			Found  bool   `json:"found"`
+			Actual string `json:"actual"`
+		}
+		_ = sess.eval(ctx, fmt.Sprintf(pickComboboxOptionJS, elExpr, v), &cbRes)
+		if !cbRes.Found && value != "" {
+			// Typeahead fallback: type value and wait briefly for filtered options.
+			_, _ = cdp.Call(ctx, sess.conn, input.InsertText, input.InsertTextParams{Text: value})
+			time.Sleep(200 * time.Millisecond)
+			_ = sess.eval(ctx, fmt.Sprintf(pickComboboxOptionJS, elExpr, v), &cbRes)
+		}
+		if !cbRes.Found {
+			return exit.New(exit.User, "combobox %s has no option matching %q (actual: %q)", el, value, cbRes.Actual)
+		}
+		return nil
+
+	case "tokeninput":
+		_ = sess.eval(ctx, fmt.Sprintf(`((el) => { if (!el) return; el.scrollIntoView({block:'center',behavior:'instant'}); const inp = el.tagName === 'INPUT' ? el : (el.querySelector('input') || el); inp.focus(); })(%s)`, elExpr), nil)
+		if value != "" {
+			_, err := cdp.Call(ctx, sess.conn, input.InsertText, input.InsertTextParams{Text: value})
+			if err != nil {
+				return exit.New(exit.Upstream, "insert token %s: %v", el, err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			v, _ := json.Marshal(value)
+			var optRes struct {
+				Found bool `json:"found"`
+			}
+			_ = sess.eval(ctx, fmt.Sprintf(pickComboboxOptionJS, elExpr, v), &optRes)
+			if !optRes.Found {
+				_, _ = cdp.Call(ctx, sess.conn, input.DispatchKeyEvent, input.DispatchKeyEventParams{
+					Type:                  input.DispatchKeyEventTypeRawKeyDown,
+					Key:                   "Enter",
+					Code:                  "Enter",
+					WindowsVirtualKeyCode: 13,
+				})
+				_, _ = cdp.Call(ctx, sess.conn, input.DispatchKeyEvent, input.DispatchKeyEventParams{
+					Type:                  input.DispatchKeyEventTypeKeyUp,
+					Key:                   "Enter",
+					Code:                  "Enter",
+					WindowsVirtualKeyCode: 13,
+				})
+			}
+			time.Sleep(80 * time.Millisecond)
+			var hasChip bool
+			_ = sess.eval(ctx, fmt.Sprintf(`((el, val) => {
+				if (!el) return false;
+				const box = el.closest('[aria-multiselectable="true"], [data-tokeninput="true"]') || el.parentElement || el;
+				return (box.innerText || "").toLowerCase().includes((val || "").trim().toLowerCase());
+			})(%s, %s)`, elExpr, v), &hasChip)
+			if !hasChip {
+				return exit.New(exit.User, "tokeninput %s did not record chip %q", el, value)
+			}
+		}
 		return nil
 	}
 
 	// Text input or textarea or contenteditable: focus, select all, insert
 	focusScript := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
+		const el = %s;
 		if (!el) return false;
 		el.focus();
 		if (typeof el.select === "function") {
@@ -714,7 +1456,7 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 			document.execCommand("selectAll");
 		}
 		return true;
-	})()`, q)
+	})()`, elExpr)
 
 	var focused bool
 	if err := sess.eval(ctx, focusScript, &focused); err != nil || !focused {
@@ -751,6 +1493,13 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 	if err != nil {
 		return exit.New(exit.Upstream, "insert text: %v", err)
 	}
+	if value != "" {
+		var actual string
+		_ = sess.eval(ctx, fmt.Sprintf(readFieldValueJS, elExpr), &actual)
+		if strings.TrimSpace(actual) == "" {
+			return exit.New(exit.User, "fill %s mismatch: value %q did not stick (actual is empty)", el, value)
+		}
+	}
 	return nil
 }
 
@@ -766,6 +1515,9 @@ func (d *Daemon) typeText(tabID, text, submit string, timeout time.Duration) (Ac
 
 	return d.actOn(tabID, timeout, func(ctx context.Context, sess *tabSession) error {
 		if text != "" {
+			if err := d.checkSensitiveInput(ctx, sess, "document.activeElement", "type"); err != nil {
+				return err
+			}
 			_, err := cdp.Call(ctx, sess.conn, input.InsertText, input.InsertTextParams{Text: text})
 			if err != nil {
 				return exit.New(exit.Upstream, "type text: %v", err)
@@ -859,9 +1611,51 @@ func (d *Daemon) screenshot(tabID string, timeout time.Duration) ([]byte, error)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	buf, err := cdp.Call(ctx, sess.conn, page.CaptureScreenshot, page.CaptureScreenshotParams{
-		Format: page.CaptureScreenshotFormatPng,
-	})
+	d.mu.Lock()
+	headless := d.headless
+	profileDir := d.profileDir
+	d.mu.Unlock()
+	if !headless {
+		if bconn, berr := d.browserConn(ctx); berr == nil {
+			_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: target.ID(tabID)})
+			if win, werr := cdp.Call(ctx, bconn, browser.GetWindowForTarget, browser.GetWindowForTargetParams{TargetID: target.ID(tabID)}); werr == nil && win.Bounds != nil && win.Bounds.WindowState == browser.WindowStateMinimized {
+				_, _ = cdp.Call(ctx, bconn, browser.SetWindowBounds, browser.SetWindowBoundsParams{
+					WindowID: win.WindowID,
+					Bounds:   &browser.Bounds{WindowState: browser.WindowStateNormal},
+				})
+			}
+			_ = bconn.Close()
+		}
+	}
+
+	fromSurface := true
+	optSpeed := true
+	params := page.CaptureScreenshotParams{
+		Format:           page.CaptureScreenshotFormatPng,
+		FromSurface:      &fromSurface,
+		OptimizeForSpeed: &optSpeed,
+	}
+
+	firstTimeout := timeout
+	if !headless && timeout > 8*time.Second {
+		firstTimeout = 8 * time.Second
+	}
+	tryCtx, tryCancel := context.WithTimeout(ctx, firstTimeout)
+	buf, err := cdp.Call(tryCtx, sess.conn, page.CaptureScreenshot, params)
+	tryCancel()
+
+	if err != nil && !headless && ctx.Err() == nil {
+		// Windows DWM/Viz compositor can suspend frames when Chrome is minimized
+		// or occluded; restore/focus the window via Win32 and retry once.
+		if profileDir != "" {
+			osport.Current().FocusProfileWindow(profileDir)
+		}
+		if bconn, berr := d.browserConn(ctx); berr == nil {
+			_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: target.ID(tabID)})
+			_ = bconn.Close()
+		}
+		buf, err = cdp.Call(ctx, sess.conn, page.CaptureScreenshot, params)
+	}
 	if err != nil {
 		return nil, exit.New(exit.Upstream, "capture screenshot: %v", err)
 	}
@@ -889,13 +1683,23 @@ func (d *Daemon) read(tabID, ref string, max int, timeout time.Duration) (string
 
 	var js string
 	if ref == "" {
-		js = `(document.querySelector('main, article') || document.body || document.documentElement).innerText || ""`
+		js = `(() => {
+			let txt = (document.querySelector('main, article') || document.body || document.documentElement).innerText || "";
+			for (const f of document.querySelectorAll('iframe')) {
+				try {
+					const ft = f.contentDocument && f.contentDocument.body && f.contentDocument.body.innerText;
+					if (ft && ft.trim()) txt += "\n" + ft;
+				} catch (_) {}
+			}
+			return txt;
+		})()`
 	} else {
 		sel, err := sess.selector(ctx, ref)
 		if err != nil {
 			sel = ref
 		}
-		js = fmt.Sprintf(`(function(){ var el = document.querySelector(%q); return el ? (el.innerText || "") : ""; })()`, sel)
+		q, _ := json.Marshal(sel)
+		js = fmt.Sprintf(`(function(){ var el = %s; return el ? (el.innerText || "") : ""; })()`, resolveElExpr(q))
 	}
 
 	var text string
@@ -914,4 +1718,118 @@ func (d *Daemon) read(tabID, ref string, max int, timeout time.Duration) (string
 	}
 
 	return text, nil
+}
+
+// ExtractResult holds structured rows extracted by `bxw extract`.
+type ExtractResult struct {
+	Mode  string              `json:"mode"`
+	URL   string              `json:"url"`
+	Count int                 `json:"count"`
+	Rows  []map[string]string `json:"rows"`
+}
+
+func (d *Daemon) extract(tabID, ref, mode string, limit int, timeout time.Duration) (ExtractResult, error) {
+	sess, err := d.tabSession(tabID)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	if err := sess.errIfDialog(); err != nil {
+		return ExtractResult{}, err
+	}
+	if mode == "" {
+		mode = "table"
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	d.setActiveTabID(sess.id)
+	curURL, _ := sess.location(ctx)
+
+	scopeExpr := "document"
+	if ref != "" {
+		sel, err := sess.selector(ctx, ref)
+		if err != nil {
+			sel = ref
+		}
+		q, _ := json.Marshal(sel)
+		scopeExpr = fmt.Sprintf("(%s || document)", resolveElExpr(q))
+	}
+
+	script := fmt.Sprintf(`((scope, mode, limit) => {
+		const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
+		const rows = [];
+		if (mode === "table") {
+			const tbl = scope.tagName === "TABLE" ? scope : scope.querySelector("table");
+			if (!tbl) return rows;
+			const trs = Array.from(tbl.querySelectorAll("tr"));
+			if (!trs.length) return rows;
+			let headers = Array.from(trs[0].querySelectorAll("th")).map((th, i) => norm(th.innerText) || ("col_" + i));
+			let startIdx = 1;
+			if (!headers.length) {
+				const firstCells = trs[0].querySelectorAll("td,th");
+				headers = Array.from(firstCells).map((_, i) => "col_" + i);
+				startIdx = 0;
+			}
+			for (let i = startIdx; i < trs.length && rows.length < limit; i++) {
+				const cells = Array.from(trs[i].querySelectorAll("td,th"));
+				if (!cells.length) continue;
+				const obj = {};
+				cells.forEach((c, idx) => {
+					const k = headers[idx] || ("col_" + idx);
+					obj[k] = norm(c.innerText);
+				});
+				rows.push(obj);
+			}
+			return rows;
+		}
+		if (mode === "links") {
+			const seen = new Set();
+			for (const a of scope.querySelectorAll("a[href]")) {
+				if (rows.length >= limit) break;
+				const href = a.href || a.getAttribute("href") || "";
+				if (!href || seen.has(href)) continue;
+				seen.add(href);
+				rows.push({ text: norm(a.innerText || a.getAttribute("aria-label")), href });
+			}
+			return rows;
+		}
+		// cards
+		const cands = Array.from(scope.querySelectorAll('article, [role="listitem"], .card, [class*="card"], li'));
+		for (const el of cands) {
+			if (rows.length >= limit) break;
+			const txt = norm(el.innerText);
+			if (!txt) continue;
+			const h = el.querySelector("h1,h2,h3,h4,strong,[class*='title']");
+			const a = el.querySelector("a[href]");
+			rows.push({
+				title: norm(h ? h.innerText : txt.split("\n")[0]),
+				text: txt.slice(0, 300),
+				url: a ? (a.href || a.getAttribute("href") || "") : ""
+			});
+		}
+		return rows;
+	})(%s, %q, %d)`, scopeExpr, mode, limit)
+
+	var rows []map[string]string
+	if err := sess.eval(ctx, script, &rows); err != nil {
+		return ExtractResult{}, exit.New(exit.Upstream, "extract (%s): %v", mode, err)
+	}
+	if rows == nil {
+		rows = []map[string]string{}
+	}
+	return ExtractResult{
+		Mode:  mode,
+		URL:   curURL,
+		Count: len(rows),
+		Rows:  rows,
+	}, nil
 }

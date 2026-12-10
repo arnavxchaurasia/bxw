@@ -149,6 +149,8 @@ bxw setup edge --revert
 | `bxw eval <tab> <expr>` | Evaluate a JavaScript expression in the tab's execution context |
 | `bxw cdp <tab> <Domain.method> [--params <json>]` | Send any raw Chrome DevTools Protocol command |
 | `bxw perms [list\|grant\|revoke]` | Inspect and manage capability permissions |
+| `bxw perms trust-all` | Auto-allow soft capabilities (new-site nav, downloads, unredacted reads) on every site; hard guardrails still prompt |
+| `bxw perms untrust-all` | Revert `trust-all` so every site prompts again |
 | `bxw history [browser] [flags]` | Query navigation history (--since, --grep, --profile) |
 | `bxw context [browser] [--session id]` | View session context summary |
 | `bxw clean [--all]` | Clean cache, stale state, and logs |

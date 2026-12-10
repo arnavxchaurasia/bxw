@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -28,10 +29,57 @@ func (d *Daemon) gotoURL(tabID, targetURL string, timeout time.Duration) (ActRes
 		return ActResult{}, err
 	}
 
-	return d.actOn(tabID, timeout, func(ctx context.Context, sess *tabSession) error {
+	r, err := d.actOn(tabID, timeout, func(ctx context.Context, sess *tabSession) error {
 		_, err := cdp.Call(ctx, sess.conn, page.Navigate, page.NavigateParams{URL: targetURL})
 		return err
 	})
+	if err != nil {
+		return r, err
+	}
+	if hint := d.detectSignInBlock(tabID, r.URL); hint != "" {
+		r.Hint = hint
+	}
+	return r, nil
+}
+
+// detectSignInBlock reports a bxw-login hint when a navigation lands on a
+// Google/OAuth sign-in interstitial that refuses CDP-driven browsers
+// ("This browser or app may not be secure"). bxw's launched sessions always
+// run with --remote-debugging-port, which Gaia blocks for a FRESH sign-in;
+// the fix is `bxw login <browser>`, which signs in without remote debugging
+// and persists the session for later `bxw launch` runs.
+func (d *Daemon) detectSignInBlock(tabID, finalURL string) string {
+	if !isSignInHost(finalURL) {
+		return ""
+	}
+	sess, err := d.tabSession(tabID)
+	if err != nil {
+		return ""
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var blocked bool
+	js := `(function(){try{var t=(document.body?document.body.innerText:'')||'';` +
+		`return /browser or app may not be secure|couldn.?t sign you in/i.test(t);}catch(e){return false;}})()`
+	if err := sess.eval(ctx, js, &blocked); err != nil || !blocked {
+		return ""
+	}
+	return fmt.Sprintf("Google blocked this CDP sign-in. Run `bxw login %s` to sign in without remote debugging, then retry `bxw launch`.", d.br.Name)
+}
+
+// isSignInHost reports whether a URL points at a known Google/OAuth sign-in host.
+func isSignInHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch u.Host {
+	case "accounts.google.com", "accounts.youtube.com", "accounts.google.co.in":
+		return true
+	}
+	return false
 }
 
 func (d *Daemon) wait(tabID string, cond waitCond, timeout time.Duration) (map[string]any, error) {

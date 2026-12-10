@@ -4,10 +4,15 @@
 package app
 
 import (
+	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -19,8 +24,11 @@ import (
 	"bxw/internal/daemon"
 	"bxw/internal/exit"
 	"bxw/internal/history"
+	"bxw/internal/monitor"
+	"bxw/internal/orchestrator"
 	"bxw/internal/osport"
 	"bxw/internal/perms"
+	"bxw/internal/safety"
 )
 
 // Version is overridden at build time via -ldflags "-X bxw/internal/app.Version=...".
@@ -28,6 +36,15 @@ var Version = "0.0.0-dev"
 
 // Run dispatches a command line (os.Args[1:]).
 func Run(args []string) error {
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--read-only" {
+			_ = os.Setenv("BXW_READ_ONLY", "1")
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	args = filtered
 	if len(args) == 0 {
 		return usage()
 	}
@@ -77,6 +94,14 @@ func Run(args []string) error {
 		return runRead(args[1:])
 	case "dialog":
 		return runDialog(args[1:])
+	case "form":
+		return runForm(args[1:])
+	case "do":
+		return runDo(args[1:])
+	case "__mcp-tools":
+		return runMCPToolsJSON()
+	case "__mcp-call":
+		return runMCPCallOnce()
 	case "console":
 		return runConsole(args[1:])
 	case "network":
@@ -97,6 +122,20 @@ func Run(args []string) error {
 		return runRecall(args[1:])
 	case "done":
 		return runDone(args[1:])
+	case "assert":
+		return runAssert(args[1:])
+	case "record":
+		return runRecord(args[1:])
+	case "replay":
+		return runReplay(args[1:])
+	case "monitor":
+		return runMonitor(args[1:])
+	case "extract":
+		return runExtract(args[1:])
+	case "batch":
+		return runBatch(args[1:])
+	case "macro":
+		return runMacro(args[1:])
 	case "clean":
 		return runClean(args[1:])
 	case "setup":
@@ -105,6 +144,8 @@ func Run(args []string) error {
 		return runMCP(args[1:])
 	case "stop":
 		return runStop(args[1:])
+	case "ui":
+		return runUI(args[1:])
 	case "doctor":
 		return runDoctor()
 	case "__daemon": // internal: the background singleton entrypoint
@@ -140,18 +181,20 @@ usage:
   bxw emulate <tab> [flags]                   emulate mobile/desktop, network, cpu, geo, dark mode
                                               flags: --device, --network, --cpu, --geo, --media
   bxw setup <browser> [--revert]      enable/disable remote debugging on real profile
-  bxw mcp [install [client]]          speak MCP over stdio or install into AI clients
+  bxw ui [browser]                    reopen/focus the floating WebView2 command bar
+  bxw mcp [install [client]]          speak MCP over stdio or install into AI clients (supports BXW_READ_ONLY=1)
   bxw snapshot <tab> [flags]          accessibility snapshot with stable element refs (e1, e2...)
                                       flags: --full, --ref <ref>, --find <text>, --budget <N>, --out <file>
   bxw query <tab> [flags]             filter and rank elements by role, name, text, proximity
                                       flags: --role <r>, --name <n>, --text <t>, --near <label>, --limit <k>, --json
   bxw screenshot <tab> [flags]        capture viewport PNG, saving to cache (prints bxw://cache link)
                                       flags: --out <file>
-  bxw click <tab> <ref|sel> [--double] [--wait] [--verbose] click an element by ref or CSS selector
+  bxw click <tab> <ref|sel> [--double] [--wait] [--dry-run] [--verbose] click an element by ref or CSS selector
   bxw hover <tab> <ref|sel> [--verbose] hover over an element by ref or CSS selector
   bxw drag <tab> <from> <to> [--verbose] drag element to destination element
-  bxw upload <tab> <ref|sel> <file>.. [--verbose] set files on an input[type=file] element
-  bxw fill <tab> <ref|sel> <val>... [--wait] [--verbose] fill form inputs, selects, or toggles
+  bxw upload <tab> <ref|sel> <file>.. [--dry-run] [--verbose] set files on an input[type=file] element
+  bxw fill <tab> <ref|sel> <val>... [--wait] [--dry-run] [--verbose] fill form inputs, selects, or toggles
+  global flags: --read-only           block all mutating operations (or set BXW_READ_ONLY=1)
   bxw type <tab> <text> [--submit <k>] [--verbose] type text into active element
   bxw key <tab> <combo> [--verbose]   press key or combination (e.g. Enter, Control+A)
   bxw eval <tab> <expr>               evaluate JavaScript on the tab
@@ -161,6 +204,13 @@ usage:
   bxw context [browser] [--session id] view session context summary
   bxw recall <tab|session> [flags]    episodic recall timeline (--grep, --since, --limit, --browser)
   bxw done [session] [--takeaway <t>] close out a session with a distilled takeaway
+  bxw assert <tab> [flags]            assert text/selector/url/count/snapshot on a tab
+  bxw record <tab> --out <flow.json>  record deterministic actions (--stop to save)
+  bxw replay <flow.json> [--tab <t>]  deterministically replay a recorded flow.json
+  bxw monitor <list|show|reset|diff>  manage change-only monitor states (--quiet for cron)
+  bxw extract <tab> [flags]           extract table/links/cards to JSON or CSV (--mode, --ref, --limit, -o)
+  bxw batch <file.csv> [flags]        run workflow row-by-row (--goal, --batch-size, --monitor, --out)
+  bxw macro <save|list|run> [args]    manage & run parameterized saved macros (--var k=v)
   bxw clean [--all]                   clean cache, stale state, and logs
   bxw stop <browser>                  stop the daemon
   bxw doctor                          self-check this machine
@@ -284,16 +334,30 @@ func runLaunch(args []string) error {
 	headless := false
 	realProfile := false
 	targetURL := "about:blank"
+	proxyServer := ""
+	viewport := ""
 	var browserName string
 
-	for _, a := range args {
-		if a == "--headless" {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--headless":
 			headless = true
-		} else if a == "--real-profile" {
+		case a == "--real-profile":
 			realProfile = true
-		} else if browserName == "" && !strings.HasPrefix(a, "-") {
+		case a == "--proxy-server" && i+1 < len(args):
+			i++
+			proxyServer = args[i]
+		case strings.HasPrefix(a, "--proxy-server="):
+			proxyServer = strings.TrimPrefix(a, "--proxy-server=")
+		case a == "--viewport" && i+1 < len(args):
+			i++
+			viewport = args[i]
+		case strings.HasPrefix(a, "--viewport="):
+			viewport = strings.TrimPrefix(a, "--viewport=")
+		case browserName == "" && !strings.HasPrefix(a, "-"):
 			browserName = a
-		} else if targetURL == "about:blank" && !strings.HasPrefix(a, "-") {
+		case targetURL == "about:blank" && !strings.HasPrefix(a, "-"):
 			targetURL = a
 		}
 	}
@@ -311,6 +375,8 @@ func runLaunch(args []string) error {
 		"headless":     headless,
 		"url":          targetURL,
 		"real_profile": realProfile,
+		"proxy_server": proxyServer,
+		"viewport":     viewport,
 	})
 	if err != nil {
 		return exit.New(exit.Upstream, "%v", err)
@@ -327,16 +393,34 @@ func runLaunch(args []string) error {
 
 func runLogin(args []string) error {
 	if len(args) < 1 {
-		return exit.New(exit.Usage, "usage: bxw login <browser> [url]")
+		return exit.New(exit.Usage, "usage: bxw login <browser> [url] [--wait] [--cdp]")
 	}
-	targetURL := "https://google.com"
+	targetURL := "https://accounts.google.com"
 	var browserName string
+	wait := false
+	withCDP := false
 	for _, a := range args {
-		if browserName == "" && !strings.HasPrefix(a, "-") {
-			browserName = a
-		} else if !strings.HasPrefix(a, "-") {
-			targetURL = a
+		switch a {
+		case "--wait":
+			wait = true
+		case "--cdp":
+			withCDP = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				return exit.New(exit.Usage, "unknown flag %q (usage: bxw login <browser> [url] [--wait] [--cdp])", a)
+			}
+			if browserName == "" {
+				browserName = a
+			} else {
+				targetURL = a
+			}
 		}
+	}
+	if browserName == "" {
+		return exit.New(exit.Usage, "usage: bxw login <browser> [url] [--wait] [--cdp]")
+	}
+	if err := safety.ValidateNavigationURL(targetURL, true); err != nil {
+		return err
 	}
 
 	b, ok := browser.Find(browserName)
@@ -344,18 +428,49 @@ func runLogin(args []string) error {
 		return exit.New(exit.NotFound, "browser %q not installed (try: bxw list browsers)", browserName)
 	}
 
-	fmt.Printf("Launching %s with persistent profile for login at %s...\n", b.Label, targetURL)
-	data, err := daemon.Call(b.Name, "launch", map[string]any{
-		"headless":     false,
-		"url":          targetURL,
-		"real_profile": false,
-	})
-	if err != nil {
-		return exit.New(exit.Upstream, "%v", err)
+	if withCDP {
+		fmt.Printf("Launching %s with persistent profile (CDP enabled) for login at %s...\n", b.Label, targetURL)
+		data, err := daemon.Call(b.Name, "launch", map[string]any{
+			"headless":     false,
+			"url":          targetURL,
+			"real_profile": false,
+		})
+		if err != nil {
+			return exit.New(exit.Upstream, "%v", err)
+		}
+		var res map[string]any
+		_ = json.Unmarshal(data, &res)
+		fmt.Printf("Persistent profile opened. Log into your accounts in the opened browser window.\nSession tokens will persist across future bxw runs.\n")
+		return nil
 	}
-	var res map[string]any
-	_ = json.Unmarshal(data, &res)
-	fmt.Printf("Persistent profile opened. Log into your accounts in the opened browser window.\nSession tokens will persist across future bxw runs.\n")
+
+	// Stop any active daemon so no existing CDP instance holds the profile lock.
+	_, _ = daemon.Call(b.Name, "stop", nil)
+	profileDir := osport.Current().ProfileDir(b.Name)
+	_ = os.MkdirAll(profileDir, 0o755)
+	_, _ = osport.Current().KillByProfileDir(profileDir)
+
+	launchArgs := []string{
+		"--user-data-dir=" + profileDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--new-window",
+		targetURL,
+	}
+
+	if wait {
+		fmt.Printf("Opened %s cleanly (without CDP) at %s.\nSign into Google/your accounts, then close the browser window. Future bxw runs will reuse this session.\n", b.Label, targetURL)
+		cmd := exec.Command(b.Exe, launchArgs...)
+		if err := cmd.Run(); err != nil {
+			return exit.New(exit.Upstream, "login browser exited with error: %v", err)
+		}
+		return nil
+	}
+
+	if _, err := osport.Current().SpawnDetached(b.Exe, launchArgs); err != nil {
+		return exit.New(exit.Upstream, "spawn %s: %v", b.Label, err)
+	}
+	fmt.Printf("Opened %s cleanly (without CDP) at %s.\nSign into Google/your accounts, then close the browser window. Future bxw runs will reuse this session.\n", b.Label, targetURL)
 	return nil
 }
 
@@ -604,9 +719,9 @@ func runScreenshot(args []string) error {
 		return err
 	}
 
-	uri, _, err := cache.Put(data, ".png")
+	uri, shotPath, err := cache.PutScreenshot(data)
 	if err != nil {
-		return exit.New(exit.Internal, "cache screenshot: %v", err)
+		return exit.New(exit.Internal, "save screenshot: %v", err)
 	}
 
 	if outFile != "" {
@@ -616,8 +731,7 @@ func runScreenshot(args []string) error {
 		fmt.Printf("wrote %s (%s)\n", outFile, uri)
 		return nil
 	}
-
-	fmt.Println(uri)
+	fmt.Printf("%s (%s)\n", shotPath, uri)
 	return nil
 }
 
@@ -626,6 +740,7 @@ func runClick(args []string) error {
 	var browserName string
 	double := false
 	wait := false
+	dryRun := false
 	verbose := false
 
 	for i := 0; i < len(args); i++ {
@@ -634,6 +749,8 @@ func runClick(args []string) error {
 			double = true
 		case "--wait":
 			wait = true
+		case "--dry-run":
+			dryRun = true
 		case "--verbose":
 			verbose = true
 		case "--browser":
@@ -659,14 +776,22 @@ func runClick(args []string) error {
 		return err
 	}
 
-	data, err := daemon.Call(name, "click", map[string]any{
+	callArgs := map[string]any{
 		"tab":      pos[0],
 		"selector": pos[1],
 		"double":   double,
 		"wait":     wait,
-	})
+	}
+	if dryRun {
+		callArgs["dry_run"] = true
+	}
+	data, err := daemon.Call(name, "click", callArgs)
 	if err != nil {
 		return err
+	}
+	if dryRun {
+		fmt.Println(string(data))
+		return nil
 	}
 
 	var res daemon.ActResult
@@ -806,10 +931,13 @@ func runDrag(args []string) error {
 func runUpload(args []string) error {
 	var pos []string
 	var browserName string
+	dryRun := false
 	verbose := false
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "--dry-run":
+			dryRun = true
 		case "--verbose":
 			verbose = true
 		case "--browser":
@@ -839,13 +967,21 @@ func runUpload(args []string) error {
 		return err
 	}
 
-	data, err := daemon.Call(name, "upload", map[string]any{
+	callArgs := map[string]any{
 		"tab":      tab,
 		"selector": el,
 		"paths":    files,
-	})
+	}
+	if dryRun {
+		callArgs["dry_run"] = true
+	}
+	data, err := daemon.Call(name, "upload", callArgs)
 	if err != nil {
 		return err
+	}
+	if dryRun {
+		fmt.Println(string(data))
+		return nil
 	}
 
 	var res daemon.ActResult
@@ -865,12 +1001,15 @@ func runFill(args []string) error {
 	var pos []string
 	var browserName string
 	wait := false
+	dryRun := false
 	verbose := false
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--wait":
 			wait = true
+		case "--dry-run":
+			dryRun = true
 		case "--verbose":
 			verbose = true
 		case "--browser":
@@ -903,13 +1042,21 @@ func runFill(args []string) error {
 		return err
 	}
 
-	data, err := daemon.Call(name, "fill", map[string]any{
+	callArgs := map[string]any{
 		"tab":   tab,
 		"pairs": string(pairsJSON),
 		"wait":  wait,
-	})
+	}
+	if dryRun {
+		callArgs["dry_run"] = true
+	}
+	data, err := daemon.Call(name, "fill", callArgs)
 	if err != nil {
 		return err
+	}
+	if dryRun {
+		fmt.Println(string(data))
+		return nil
 	}
 
 	var res daemon.ActResult
@@ -2082,8 +2229,32 @@ func runPerms(args []string) error {
 		fmt.Printf("revoked %s for %s\n", capName, origin)
 		return nil
 
+	case "trust-all":
+		// Blanket-allow the soft capabilities on every site so routine browsing
+		// (new-site navigation, downloads, unredacted reads) never prompts —
+		// like Claude Code's auto-accept. Hard guardrails (form submit, purchase,
+		// delete, credentials, eval, raw CDP) are deliberately NOT granted and
+		// still require explicit confirmation on each site.
+		soft := perms.SoftCapabilities()
+		for _, c := range soft {
+			if err := perms.Default().Grant("*", c, perms.ScopeAlways, 0); err != nil {
+				return exit.New(exit.Internal, "trust-all: grant %s: %v", c, err)
+			}
+		}
+		fmt.Printf("trust-all enabled: %s are now auto-allowed on every site.\n", strings.Join(soft, ", "))
+		fmt.Printf("Hard guardrails (form submit, purchase, delete, credentials, eval, raw CDP) still prompt.\n")
+		fmt.Printf("(Revert with: bxw perms untrust-all)\n")
+		return nil
+
+	case "untrust-all":
+		if err := perms.Default().Revoke("*", "*"); err != nil {
+			return exit.New(exit.Internal, "untrust-all: %v", err)
+		}
+		fmt.Printf("trust-all disabled: every site prompts again for gated capabilities.\n")
+		return nil
+
 	default:
-		return exit.New(exit.Usage, "usage: bxw perms [list|grant|revoke]")
+		return exit.New(exit.Usage, "usage: bxw perms [list|grant|revoke|trust-all|untrust-all]")
 	}
 }
 
@@ -2397,6 +2568,464 @@ func runStop(args []string) error {
 	return nil
 }
 
+func runUI(args []string) error {
+	var browserFlag string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		browserFlag = args[0]
+	}
+	name, err := resolveBrowser(browserFlag)
+	if err != nil {
+		return err
+	}
+	if _, err := daemon.Call(name, "attention", map[string]any{
+		"title":  "bxw — Browser Assistant",
+		"reason": "Command bar reopened.",
+		"urgent": false,
+	}); err != nil {
+		return exit.New(exit.Upstream, "%v", err)
+	}
+	fmt.Printf("opened command bar for %s\n", name)
+	return nil
+}
+
+func runAssert(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw assert <tab> [--text t] [--selector s] [--url u] [--count n] [--snapshot f] [--update]")
+	}
+	tabID := args[0]
+	payload := map[string]any{"tab": tabID}
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--text":
+			if i+1 < len(args) {
+				i++
+				payload["text"] = args[i]
+			}
+		case "--selector":
+			if i+1 < len(args) {
+				i++
+				payload["selector"] = args[i]
+			}
+		case "--url":
+			if i+1 < len(args) {
+				i++
+				payload["url"] = args[i]
+			}
+		case "--count":
+			if i+1 < len(args) {
+				i++
+				n, err := strconv.Atoi(args[i])
+				if err != nil {
+					return exit.New(exit.Validation, "invalid --count %q", args[i])
+				}
+				payload["count"] = n
+			}
+		case "--snapshot":
+			if i+1 < len(args) {
+				i++
+				payload["snapshot"] = args[i]
+			}
+		case "--update":
+			payload["update"] = true
+		default:
+			return exit.New(exit.Usage, "unknown assert flag %q", args[i])
+		}
+	}
+	bName, err := resolveBrowser("")
+	if err != nil {
+		return err
+	}
+	data, err := daemon.Call(bName, "assert", payload)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+func runRecord(args []string) error {
+	var tabID, outPath string
+	stopRec := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--out":
+			if i+1 < len(args) {
+				i++
+				outPath = args[i]
+			}
+		case "--stop":
+			stopRec = true
+		default:
+			if !strings.HasPrefix(args[i], "-") && tabID == "" {
+				tabID = args[i]
+			}
+		}
+	}
+	bName, err := resolveBrowser("")
+	if err != nil {
+		return err
+	}
+	data, err := daemon.Call(bName, "record", map[string]any{
+		"tab":  tabID,
+		"out":  outPath,
+		"stop": stopRec,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+func runReplay(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw replay <flow.json> [--tab <t>]")
+	}
+	var flowPath, tabID string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--tab" && i+1 < len(args) {
+			i++
+			tabID = args[i]
+		} else if !strings.HasPrefix(args[i], "-") && flowPath == "" {
+			flowPath = args[i]
+		}
+	}
+	if flowPath == "" {
+		return exit.New(exit.Usage, "usage: bxw replay <flow.json> [--tab <t>]")
+	}
+	bName, err := resolveBrowser("")
+	if err != nil {
+		return err
+	}
+	data, err := daemon.Call(bName, "replay", map[string]any{
+		"tab":  tabID,
+		"path": flowPath,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+func runMonitor(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw monitor <list|show <name>|reset <name>|diff <name> <file.json|-> [--quiet]>")
+	}
+	switch args[0] {
+	case "list":
+		states, err := monitor.List()
+		if err != nil {
+			return exit.New(exit.Internal, "list monitors: %v", err)
+		}
+		if len(states) == 0 {
+			fmt.Println("(no saved monitors)")
+			return nil
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "NAME\tITEMS\tUPDATED")
+		for _, st := range states {
+			fmt.Fprintf(w, "%s\t%d\t%s\n", st.Name, len(st.Items), st.UpdatedAt.Format(time.RFC3339))
+		}
+		return w.Flush()
+
+	case "show":
+		if len(args) < 2 {
+			return exit.New(exit.Usage, "usage: bxw monitor show <name>")
+		}
+		st, existed, err := monitor.Load(args[1])
+		if err != nil {
+			return exit.New(exit.Internal, "load monitor: %v", err)
+		}
+		if !existed {
+			return exit.New(exit.NotFound, "monitor %q not found", args[1])
+		}
+		raw, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(raw))
+		return nil
+
+	case "reset":
+		if len(args) < 2 {
+			return exit.New(exit.Usage, "usage: bxw monitor reset <name>")
+		}
+		if err := monitor.Reset(args[1]); err != nil {
+			return exit.New(exit.Internal, "reset monitor: %v", err)
+		}
+		fmt.Printf("reset monitor %s\n", args[1])
+		return nil
+
+	case "diff":
+		if len(args) < 3 {
+			return exit.New(exit.Usage, "usage: bxw monitor diff <name> <file.json|-> [--quiet]")
+		}
+		name := args[1]
+		src := args[2]
+		quiet := false
+		for _, a := range args[3:] {
+			if a == "--quiet" || a == "-q" {
+				quiet = true
+			}
+		}
+		var raw []byte
+		var err error
+		if src == "-" {
+			raw, err = io.ReadAll(os.Stdin)
+		} else {
+			raw, err = os.ReadFile(src)
+		}
+		if err != nil {
+			return exit.New(exit.User, "read monitor items: %v", err)
+		}
+		var items []monitor.Item
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return exit.New(exit.Validation, "parse monitor items JSON: %v", err)
+		}
+		res, err := monitor.DiffAndSave(name, items)
+		if err != nil {
+			return exit.New(exit.Internal, "monitor diff: %v", err)
+		}
+		if quiet && !res.HasChanges {
+			return nil
+		}
+		out, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(out))
+		return nil
+
+	default:
+		return exit.New(exit.Usage, "unknown monitor subcommand %q (want: list|show|reset|diff)", args[0])
+	}
+}
+
+func runExtract(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw extract <tab> [--ref <r>] [--mode table|links|cards] [--limit N] [-o out.csv]")
+	}
+	tabID := args[0]
+	mode := "table"
+	ref := ""
+	limit := 50
+	outFile := ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--ref":
+			if i+1 < len(args) {
+				i++
+				ref = args[i]
+			}
+		case "--mode":
+			if i+1 < len(args) {
+				i++
+				mode = args[i]
+			}
+		case "--limit":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil {
+					limit = n
+				}
+			}
+		case "-o", "--out":
+			if i+1 < len(args) {
+				i++
+				outFile = args[i]
+			}
+		}
+	}
+	bName, err := resolveBrowser("")
+	if err != nil {
+		return err
+	}
+	data, err := daemon.Call(bName, "extract", map[string]any{
+		"tab":   tabID,
+		"ref":   ref,
+		"mode":  mode,
+		"limit": limit,
+	})
+	if err != nil {
+		return err
+	}
+	if outFile != "" && strings.HasSuffix(strings.ToLower(outFile), ".csv") {
+		var res daemon.ExtractResult
+		if err := json.Unmarshal(data, &res); err != nil {
+			return exit.New(exit.Internal, "parse extract output: %v", err)
+		}
+		if err := writeExtractCSV(outFile, res.Rows); err != nil {
+			return exit.New(exit.Internal, "write csv %s: %v", outFile, err)
+		}
+		fmt.Printf("wrote %d row(s) to %s\n", len(res.Rows), outFile)
+		return nil
+	}
+	if outFile != "" {
+		if err := os.WriteFile(outFile, data, 0o644); err != nil {
+			return exit.New(exit.Internal, "write %s: %v", outFile, err)
+		}
+		fmt.Printf("wrote extract JSON to %s\n", outFile)
+		return nil
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+func writeExtractCSV(path string, rows []map[string]string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	if len(rows) == 0 {
+		w.Flush()
+		return w.Error()
+	}
+	colSet := map[string]bool{}
+	for _, r := range rows {
+		for k := range r {
+			colSet[k] = true
+		}
+	}
+	cols := make([]string, 0, len(colSet))
+	for k := range colSet {
+		cols = append(cols, k)
+	}
+	sort.Strings(cols)
+	_ = w.Write(cols)
+	for _, r := range rows {
+		rec := make([]string, len(cols))
+		for i, c := range cols {
+			rec[i] = r[c]
+		}
+		_ = w.Write(rec)
+	}
+	w.Flush()
+	return w.Error()
+}
+
+func runBatch(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw batch <file.csv> --goal <prompt> [--batch-size 5] [--monitor <name>] [--out results.csv]")
+	}
+	csvPath := ""
+	goal := "Process each row in the browser"
+	batchSize := 5
+	monName := ""
+	outPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--goal":
+			if i+1 < len(args) {
+				i++
+				goal = args[i]
+			}
+		case "--batch-size":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil && n > 0 {
+					batchSize = n
+				}
+			}
+		case "--monitor":
+			if i+1 < len(args) {
+				i++
+				monName = args[i]
+			}
+		case "--out", "-o":
+			if i+1 < len(args) {
+				i++
+				outPath = args[i]
+			}
+		default:
+			if !strings.HasPrefix(args[i], "-") && csvPath == "" {
+				csvPath = args[i]
+			}
+		}
+	}
+	if csvPath == "" {
+		return exit.New(exit.Usage, "batch requires a <file.csv> path")
+	}
+	summary, err := orchestrator.RunCSVBatch(context.Background(), orchestrator.BatchConfig{
+		CSVPath:     csvPath,
+		Goal:        goal,
+		BatchSize:   batchSize,
+		MonitorName: monName,
+		OutCSVPath:  outPath,
+	})
+	if err != nil {
+		return exit.New(exit.User, "batch failed: %v", err)
+	}
+	raw, _ := json.MarshalIndent(summary, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
+func runMacro(args []string) error {
+	if len(args) < 1 {
+		return exit.New(exit.Usage, "usage: bxw macro <list|save <name> <flow.json>|run <name> [--var k=v] [--tab <t>]>")
+	}
+	bName, err := resolveBrowser("")
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "list":
+		data, err := daemon.Call(bName, "macro", map[string]any{"action": "list"})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	case "save":
+		if len(args) < 3 {
+			return exit.New(exit.Usage, "usage: bxw macro save <name> <flow.json>")
+		}
+		data, err := daemon.Call(bName, "macro", map[string]any{
+			"action": "save",
+			"name":   args[1],
+			"path":   args[2],
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	case "run":
+		if len(args) < 2 {
+			return exit.New(exit.Usage, "usage: bxw macro run <name> [--var k=v] [--tab <t>]")
+		}
+		name := args[1]
+		tabID := ""
+		vars := map[string]any{}
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--tab":
+				if i+1 < len(args) {
+					i++
+					tabID = args[i]
+				}
+			case "--var":
+				if i+1 < len(args) {
+					i++
+					if kv := strings.SplitN(args[i], "=", 2); len(kv) == 2 {
+						vars[kv[0]] = kv[1]
+					}
+				}
+			}
+		}
+		data, err := daemon.Call(bName, "macro", map[string]any{
+			"action": "run",
+			"name":   name,
+			"tab":    tabID,
+			"vars":   vars,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	default:
+		return exit.New(exit.Usage, "unknown macro subcommand %q (want: list|save|run)", args[0])
+	}
+}
+
 func runDaemon(args []string) error {
 	name := ""
 	for i := 0; i < len(args); i++ {
@@ -2418,11 +3047,17 @@ func resolveBrowser(flag string) (string, error) {
 		}
 		return flag, nil
 	}
+	if daemon.Running("chrome") {
+		return "chrome", nil
+	}
 	bs := browser.Installed()
 	for _, b := range bs {
 		if daemon.Running(b.Name) {
 			return b.Name, nil
 		}
+	}
+	if _, ok := browser.Find("chrome"); ok {
+		return "chrome", nil
 	}
 	if len(bs) > 0 {
 		return bs[0].Name, nil
@@ -2450,4 +3085,196 @@ func short(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+func runForm(args []string) error {
+	if len(args) < 2 {
+		return exit.New(exit.Usage, "usage: bxw form inspect <tab> | bxw form fill <tab> --data <json> [--overwrite]")
+	}
+	sub := args[0]
+	rest := args[1:]
+	var tab, browserName, dataJSON string
+	overwrite := false
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case "--browser", "-b":
+			if i+1 < len(rest) {
+				i++
+				browserName = rest[i]
+			}
+		case "--data":
+			if i+1 < len(rest) {
+				i++
+				dataJSON = rest[i]
+			}
+		case "--overwrite":
+			overwrite = true
+		default:
+			if !strings.HasPrefix(rest[i], "-") && tab == "" {
+				tab = rest[i]
+			}
+		}
+	}
+	if tab == "" {
+		return exit.New(exit.Usage, "form %s requires <tab>", sub)
+	}
+	bName, err := resolveBrowser(browserName)
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "inspect":
+		out, err := daemon.Call(bName, "form_inspect", map[string]any{"tab": tab})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
+	case "fill":
+		if dataJSON == "" {
+			return exit.New(exit.Usage, "form fill requires --data <json>")
+		}
+		out, err := daemon.Call(bName, "form_fill", map[string]any{
+			"tab":       tab,
+			"data":      dataJSON,
+			"overwrite": overwrite,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
+	default:
+		return exit.New(exit.Usage, "unknown form subcommand %q (use inspect or fill)", sub)
+	}
+}
+
+func runDo(args []string) error {
+	var goal, urlsCSV, resumeID, domain string
+	autoMode := false
+	resume := false
+	concurrency := 3
+	maxSteps := 10
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--auto":
+			autoMode = true
+		case "--resume":
+			resume = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				resumeID = args[i]
+			}
+		case "--urls":
+			if i+1 < len(args) {
+				i++
+				urlsCSV = args[i]
+			}
+		case "--domain":
+			if i+1 < len(args) {
+				i++
+				domain = args[i]
+			}
+		case "--concurrency":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil && n > 0 {
+					concurrency = n
+				}
+			}
+		case "--max-steps":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil && n > 0 {
+					maxSteps = n
+				}
+			}
+		default:
+			if !strings.HasPrefix(args[i], "-") && goal == "" {
+				goal = args[i]
+			}
+		}
+	}
+
+	if autoMode {
+		for _, capName := range []string{perms.CapDownload, perms.CapCrossOriginNav} {
+			if perms.AutoModeAllowed(capName) {
+				_ = perms.Default().Grant("about:blank", capName, perms.ScopeSession, 0)
+			}
+		}
+	}
+
+	if !resume && goal == "" {
+		return exit.New(exit.Usage, "usage: bxw do \"<goal>\" [--auto] [--urls u1,u2,...] [--concurrency 3] [--max-steps 10] | bxw do --resume [id]")
+	}
+
+	// `bxw do` drives the browser through the agy CLI; discover it once and wire the
+	// orchestrator hooks so the planner/worker/sub-agent fallbacks actually have a backend.
+	// Without this, RunBatchLedger would fail every item with "agy CLI not found".
+	agyPath := daemon.FindAgyCLI()
+	if agyPath == "" {
+		return exit.New(exit.NotFound, "bxw do needs the agy CLI, but it was not found on PATH or in %%LOCALAPPDATA%%\\agy\\bin — install agy or add it to PATH")
+	}
+	hooks := daemon.OrchestratorHooks(agyPath)
+
+	if resume {
+		ledger, err := orchestrator.LoadLedger(resumeID)
+		if err != nil {
+			return exit.New(exit.NotFound, "load ledger %q: %v", resumeID, err)
+		}
+		if autoMode {
+			ledger.AutoMode = true
+		}
+		ledger.Concurrency = concurrency
+		rep, err := orchestrator.RunBatchLedger(context.Background(), hooks, ledger, func(tally string) {
+			fmt.Println(tally)
+		})
+		if err != nil {
+			return err
+		}
+		raw, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(raw))
+		return nil
+	}
+
+	if urlsCSV != "" {
+		parts := strings.Split(urlsCSV, ",")
+		var items []orchestrator.LedgerItem
+		for idx, u := range parts {
+			u = strings.TrimSpace(u)
+			if u != "" {
+				items = append(items, orchestrator.LedgerItem{
+					ID:     fmt.Sprintf("item-%d", idx+1),
+					URL:    u,
+					Status: "pending",
+				})
+			}
+		}
+		ledger := &orchestrator.BatchLedger{
+			Goal:        goal,
+			Domain:      domain,
+			AutoMode:    autoMode,
+			Concurrency: concurrency,
+			Items:       items,
+		}
+		rep, err := orchestrator.RunBatchLedger(context.Background(), hooks, ledger, func(tally string) {
+			fmt.Println(tally)
+		})
+		if err != nil {
+			return err
+		}
+		raw, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(raw))
+		return nil
+	}
+
+	_ = maxSteps
+	plan, err := orchestrator.BuildPlan(context.Background(), hooks, goal, "", "", "")
+	if err != nil {
+		return err
+	}
+	res, _ := orchestrator.ExecutePlan(context.Background(), hooks, goal, plan, 0, nil, nil)
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	return nil
 }

@@ -110,6 +110,9 @@ func (b Browser) LaunchAgent(headless bool) (string, error) {
 		"--user-data-dir=" + agentDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		// Hide navigator.webdriver on regular sites. Does not bypass Google
+		// Gaia's CDP sign-in block; use `bxw login` for a fresh Google sign-in.
+		"--disable-blink-features=AutomationControlled",
 	}
 	if headless {
 		args = append(args, "--headless=new")

@@ -21,6 +21,10 @@ import (
 // and bind a free port, reading the assigned port from DevToolsActivePort to avoid
 // port-binding race conditions (Pillar A).
 func (d *Daemon) launch(headless bool, targetURL string, realProfile bool) error {
+	return d.launchWithOptions(headless, targetURL, realProfile, "", "")
+}
+
+func (d *Daemon) launchWithOptions(headless bool, targetURL string, realProfile bool, proxyServer, viewport string) error {
 	p := osport.Current()
 	if targetURL == "" {
 		targetURL = "about:blank"
@@ -45,8 +49,21 @@ func (d *Daemon) launch(headless bool, targetURL string, realProfile bool) error
 	if port, ok := cdpFromProfile(profileDir); ok {
 		d.mu.Lock()
 		d.cdpPort = port
+		d.profileDir = profileDir
+		d.headless = headless
 		d.mu.Unlock()
 		_ = os.WriteFile(portFile(p, d.br.Name), []byte(fmt.Sprint(port)), 0o644)
+		if !headless {
+			p.PromptWindowOverlay(d.buildOverlayPrompt(
+				profileDir,
+				d.br.Label+" is running in background",
+				"Click Show to bring to top, or open from taskbar.",
+				false,
+			))
+		}
+		if targetURL != "" && targetURL != "about:blank" {
+			_, _ = d.open("", targetURL, 10*time.Second)
+		}
 		return nil
 	}
 
@@ -59,9 +76,21 @@ func (d *Daemon) launch(headless bool, targetURL string, realProfile bool) error
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		// Hide navigator.webdriver so regular sites don't flag the session as
+		// automated. Note: this does NOT defeat Google Gaia's CDP-based sign-in
+		// block ("This browser or app may not be secure") — for a fresh Google
+		// sign-in use `bxw login`, which launches without remote debugging.
+		"--disable-blink-features=AutomationControlled",
 	}
 	if headless {
 		args = append(args, "--headless=new")
+	}
+	if strings.TrimSpace(proxyServer) != "" {
+		args = append(args, "--proxy-server="+strings.TrimSpace(proxyServer))
+	}
+	if vp := strings.TrimSpace(viewport); vp != "" {
+		vp = strings.ReplaceAll(strings.ToLower(vp), "x", ",")
+		args = append(args, "--window-size="+vp)
 	}
 	args = append(args, "--new-window", targetURL)
 
@@ -81,8 +110,18 @@ func (d *Daemon) launch(headless bool, targetURL string, realProfile bool) error
 	d.mu.Lock()
 	d.cdpPort = port
 	d.agentPID = pid
+	d.profileDir = profileDir
+	d.headless = headless
 	d.mu.Unlock()
 	_ = os.WriteFile(portFile(p, d.br.Name), []byte(fmt.Sprint(port)), 0o644)
+	if !headless {
+		p.PromptWindowOverlay(d.buildOverlayPrompt(
+			profileDir,
+			d.br.Label+" is running in background",
+			"Click Show to bring to top, or open from taskbar.",
+			false,
+		))
+	}
 	return nil
 }
 
