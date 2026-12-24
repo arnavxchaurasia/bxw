@@ -1,0 +1,31 @@
+---
+import { REPO, LINKS, GH_FALLBACK } from '../data/site';
+
+const links = [
+  { href: '#why', label: 'Why' },
+  { href: '#capabilities', label: 'Capabilities' },
+  { href: '#modes', label: 'Modes' },
+  { href: '#tokens', label: 'Tokens' },
+  { href: '#mcp', label: 'MCP' },
+  { href: '#cli', label: 'CLI' },
+  { href: '#safety', label: 'Security' },
+  { href: '#architecture', label: 'Arch' },
+  { href: '#install', label: 'Install' },
+  { href: '#contribute', label: 'Contribute' },
+];
+---
+
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top" aria-label="bxw — back to top"><span class="gt" aria-hidden="true">&gt;</span><span>bxw</span></a>
+    <span class="version">v{REPO.version}</span>
+    <nav class="nav-links" aria-label="Sections">
+      {links.map((l) => <a href={l.href}>{l.label}</a>)}
+    </nav>
+    <a class="nav-gh" href={LINKS.repo} rel="noopener">
+      <span>GitHub</span>
+      <span class="star" aria-hidden="true">★</span>
+      <span class="count" data-gh="stars" aria-label="{GH_FALLBACK.stars} stars">{GH_FALLBACK.stars}</span>
+    </a>
+  </div>
+</header>

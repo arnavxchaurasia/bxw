@@ -1,0 +1,115 @@
+---
+import Term from './Term.astro';
+import { TOOL_GROUPS, MCP_CONFIG, MCP_CLIENTS, MCP_INSTALL_LINES } from '../data/site';
+import { highlightJson } from '../lib/format';
+
+const jsonLines = highlightJson(MCP_CONFIG);
+const codeHtml = jsonLines.map((l) => `<span class="ln">${l}</span>`).join('');
+---
+
+<section class="section" id="mcp" aria-labelledby="mcp-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 05</span><span aria-hidden="true">/</span><span>MCP integration</span></p>
+      <h2 class="sec-title" id="mcp-title">28 tools. Drop-in for Claude Desktop, Cursor, Antigravity.</h2>
+      <p class="sec-note">JSON-RPC 2.0 over stdio, built into the binary. Tool-for-tool parity with @facets-cloud/bx v0.4.1.</p>
+    </div>
+
+    <div>
+      <div class="mcp-lead">
+        <p>
+          <strong>One MCP server, four groups.</strong> Setup finds a browser and starts a session; Read observes the
+          page; Act drives real input against refs; Debug inspects what the page is doing. Every tool maps to a
+          CLI verb, so the same session is scriptable from PowerShell or from an agent.
+        </p>
+        <span class="count">28 tools · 4 groups</span>
+      </div>
+
+      <div class="tools">
+        {
+          TOOL_GROUPS.map((g) => (
+            <div class="tool-group">
+              <div class="tool-group-head">
+                <h3>{g.name}</h3>
+                <span>{g.note}</span>
+              </div>
+              <ul class="chips" aria-label={`${g.name} tools`}>
+                {g.tools.map((t) => <li class="chip">{t}</li>)}
+              </ul>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="tabs" data-tabs>
+        <div class="tablist" role="tablist" aria-label="MCP client configuration">
+          {
+            MCP_CLIENTS.map((c, i) => (
+              <button
+                type="button"
+                class="tab"
+                role="tab"
+                id={`mcp-tab-${c.id}`}
+                aria-controls={`mcp-panel-${c.id}`}
+                aria-selected={i === 0 ? 'true' : 'false'}
+                tabindex={i === 0 ? 0 : -1}
+                data-tab
+              >{c.label}</button>
+            ))
+          }
+        </div>
+        {
+          MCP_CLIENTS.map((c, i) => (
+            <div
+              class="tabpanel"
+              role="tabpanel"
+              id={`mcp-panel-${c.id}`}
+              aria-labelledby={`mcp-tab-${c.id}`}
+              tabindex="0"
+              hidden={i !== 0}
+            >
+              <p class="cfg-path">
+                <span class="lbl">file</span>
+                <code>{c.path}</code>
+              </p>
+              <div class="code">
+                <div class="code-bar">
+                  <span class="fname"><b>{c.label}</b> <span aria-hidden="true">·</span> mcp config</span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    data-copy-from={`mcp-code-${c.id}`}
+                    data-copy-mode="text"
+                    aria-label={`Copy the ${c.label} MCP configuration`}
+                  >copy</button>
+                </div>
+                <pre class="code-body" id={`mcp-code-${c.id}`} tabindex="0" aria-label={`${c.label} MCP configuration JSON`}><code set:html={codeHtml}></code></pre>
+              </div>
+            </div>
+          ))
+        }
+      </div>
+      <p class="panel-note">
+        Note: if <code>bxw</code> is installed and on your <code>PATH</code>, use
+        <code>"command": "bxw", "args": ["mcp"]</code> instead.
+      </p>
+
+      <div class="split-2">
+        <Term
+          id="mcp-install-term"
+          title="powershell · automatic setup"
+          lines={MCP_INSTALL_LINES}
+          label="Copy the bxw mcp install command"
+        />
+        <div class="prose">
+          <p>
+            Or let bxw do it: <span class="inline-code">bxw mcp install</span> detects the Claude Desktop, Cursor and
+            Antigravity config files and writes the <span class="inline-code">bxw</span> entry for you. The
+            <span class="inline-code">bxw mcp</span> verb is the server itself — it speaks JSON-RPC 2.0 over stdio
+            and nothing else, so any MCP-capable client works with the same block.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

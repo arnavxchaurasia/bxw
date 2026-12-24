@@ -1,0 +1,15 @@
+---
+interface Props {
+  n: string;
+  label: string;
+  title: string;
+  note?: string;
+}
+const { n, label, title, note } = Astro.props;
+---
+
+<div class="sec-head">
+  <p class="sec-label"><span class="n">§ {n}</span><span aria-hidden="true">/</span><span>{label}</span></p>
+  <h2 class="sec-title">{title}</h2>
+  {note && <p class="sec-note" set:html={note} />}
+</div>

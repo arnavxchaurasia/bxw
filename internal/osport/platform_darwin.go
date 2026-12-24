@@ -256,6 +256,8 @@ func (darwinPlatform) PromptWindowOverlay(req OverlayPrompt) {
 func (darwinPlatform) DismissOverlay(profileDir string)                        {}
 func (darwinPlatform) SetOverlayActiveTab(profileDir, tabLabel, tabURL string) {}
 func (darwinPlatform) SendProfileWindowToBack(profileDir string) bool          { return false }
+func (darwinPlatform) CaptureForeground() uintptr                              { return 0 }
+func (darwinPlatform) RestoreForeground(handle uintptr)                        {}
 func (darwinPlatform) TileProfileAndOverlay(profileDir string) bool            { return false }
 func (darwinPlatform) SetOverlayAlwaysOnTop(profileDir string, onTop bool)     {}
 

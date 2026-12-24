@@ -1,0 +1,18 @@
+---
+import { STATS } from '../data/site';
+---
+
+<section class="stats-wrap" aria-label="bxw in numbers">
+  <div class="wrap">
+    <dl class="stats">
+      {
+        STATS.map((s) => (
+          <div class="stat">
+            <dt class="num">{s.n}</dt>
+            <dd class="stat-cap">{s.cap}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+</section>

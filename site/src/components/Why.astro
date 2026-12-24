@@ -1,0 +1,49 @@
+---
+import SectionHead from './SectionHead.astro';
+import DiffPanel from './DiffPanel.astro';
+---
+
+<section class="section" id="why" aria-labelledby="why-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 01</span><span aria-hidden="true">/</span><span>the problem</span></p>
+      <h2 class="sec-title" id="why-title">A screenshot is a megabyte of pixels. The page is a tree.</h2>
+      <p class="sec-note">Screenshots are slow, token-hungry, and drift. bxw reads the accessibility tree and sends the diff.</p>
+    </div>
+
+    <div class="why-grid">
+      <div>
+        <div class="prose">
+          <p>
+            Screenshot-driven browser agents pay for the whole page as an image on every turn, then
+            guess pixel coordinates — and re-guess them the moment a banner loads or the layout shifts.
+            Most of that bitmap is decoration the agent never needed.
+          </p>
+        </div>
+        <ul class="why-list">
+          <li>
+            <span class="mk" aria-hidden="true">-</span>
+            <span><strong>Screenshots re-send the page every turn.</strong> A viewport bitmap costs far more context than the structure of the page, and the cost repeats on every step.</span>
+          </li>
+          <li>
+            <span class="mk" aria-hidden="true">-</span>
+            <span><strong>Coordinates drift.</strong> A click at <code>(412, 268)</code> is wrong as soon as one element above it moves.</span>
+          </li>
+          <li>
+            <span class="mk" aria-hidden="true">+</span>
+            <span><strong>Refs and diffs don’t.</strong> bxw walks the accessibility tree, assigns sequential refs, and sends only what changed since the last snapshot.</span>
+          </li>
+        </ul>
+      </div>
+
+      <div class="why-panel">
+        <DiffPanel />
+        <p class="why-caption">
+          The same click, as a diff. The baseline lives in <code>state/&lt;browser&gt;/&lt;tab&gt;.json</code>;
+          only <code>+</code>, <code>~</code> and <code>-</code> lines cross the wire — and when nothing moved,
+          the whole reply is <code>unchanged</code>.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,62 @@
+---
+import { CLI_GROUPS, CLI_COUNT } from '../data/site';
+import { splitCommand } from '../lib/format';
+---
+
+<section class="section" id="cli" aria-labelledby="cli-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 06</span><span aria-hidden="true">/</span><span>CLI reference</span></p>
+      <h2 class="sec-title" id="cli-title">Every command. One table.</h2>
+      <p class="sec-note">Descriptions are taken from the repository README. Filter to find a verb.</p>
+    </div>
+
+    <div data-cli>
+      <div class="cli-bar">
+        <label class="cli-search">
+          <span class="prompt" aria-hidden="true">filter&gt;</span>
+          <span class="sr-only">Filter CLI commands</span>
+          <input
+            type="search"
+            id="cli-filter"
+            placeholder={`filter ${CLI_COUNT} commands…`}
+            autocomplete="off"
+            spellcheck="false"
+            data-cli-input
+          />
+          <button type="button" class="clr" data-cli-clear hidden aria-label="Clear filter">clear</button>
+        </label>
+        <span class="cli-count" role="status" aria-live="polite" data-cli-count>{CLI_COUNT} / {CLI_COUNT} commands</span>
+      </div>
+
+      {
+        CLI_GROUPS.map((g) => (
+          <details class="cli-group" open data-cli-group>
+            <summary>
+              <span class="tw" aria-hidden="true">▸</span>
+              <span class="gn">{g.name}</span>
+              <span class="gc">{g.rows.length}</span>
+            </summary>
+            <table class="cli-table">
+              <tbody>
+                {g.rows.map((r) => {
+                  const { name, args } = splitCommand(r.cmd);
+                  return (
+                    <tr data-cli-row data-search={`bxw ${r.cmd} ${r.desc}`.toLowerCase()}>
+                      <td>
+                        <span class="b" aria-hidden="true">$</span>
+                        <code><span class="cmdname">bxw {name}</span><span class="args">{args}</span></code>
+                      </td>
+                      <td>{r.desc}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </details>
+        ))
+      }
+      <p class="cli-empty" data-cli-empty hidden>no command matches that filter.</p>
+    </div>
+  </div>
+</section>

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"bxw/internal/config"
 	"bxw/internal/exit"
 	"bxw/internal/osport"
 )
@@ -94,6 +95,13 @@ func (d *Daemon) launchWithOptions(headless bool, targetURL string, realProfile 
 	}
 	args = append(args, "--new-window", targetURL)
 
+	// Remember the user's focused window so spawning the browser window doesn't
+	// steal their focus (restored after it's sent to the back, below).
+	var savedForeground uintptr
+	if !headless && !config.IsFollowEnabled() {
+		savedForeground = p.CaptureForeground()
+	}
+
 	pid, err := p.SpawnDetached(d.br.Exe, args)
 	if err != nil {
 		return err
@@ -115,6 +123,10 @@ func (d *Daemon) launchWithOptions(headless bool, targetURL string, realProfile 
 	d.mu.Unlock()
 	_ = os.WriteFile(portFile(p, d.br.Name), []byte(fmt.Sprint(port)), 0o644)
 	if !headless {
+		if !config.IsFollowEnabled() {
+			p.SendProfileWindowToBack(profileDir)
+			p.RestoreForeground(savedForeground)
+		}
 		p.PromptWindowOverlay(d.buildOverlayPrompt(
 			profileDir,
 			d.br.Label+" is running in background",
@@ -155,16 +167,30 @@ func (d *Daemon) listTabsFiltered(profileRef string) ([]Tab, error) {
 
 	pNames := d.profileNames()
 
-	// Try getting browser target info for browserContextId mapping
+	// Try getting browser target info for browserContextId mapping and live-target reconciliation (#7).
 	ctxMap := make(map[string]string) // targetID -> profileDir
+	liveTargets := make(map[string]bool)
+	hasLiveTargets := false
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if bconn, err := d.browserConn(ctx); err == nil {
 		if btgt, err := d.browserTargets(ctx, bconn); err == nil {
+			hasLiveTargets = true
 			d.mu.Lock()
 			for _, t := range btgt {
+				liveTargets[string(t.TargetID)] = true
 				if dir, ok := d.profileOf[t.BrowserContextID]; ok {
 					ctxMap[string(t.TargetID)] = dir
+				}
+			}
+			for id, s := range d.sessions {
+				if !liveTargets[id] && s != nil && s.conn != nil {
+					s.conn.mu.Lock()
+					dead := s.conn.closeErr != nil
+					s.conn.mu.Unlock()
+					if dead {
+						delete(d.sessions, id)
+					}
 				}
 			}
 			d.mu.Unlock()
@@ -182,6 +208,9 @@ func (d *Daemon) listTabsFiltered(profileRef string) ([]Tab, error) {
 	pages := make([]Tab, 0, len(all))
 	for _, t := range all {
 		if t.Type != "page" || strings.Contains(t.URL, "bxprobe-") || strings.Contains(t.URL, "bxwprobe-") {
+			continue
+		}
+		if hasLiveTargets && !liveTargets[t.ID] {
 			continue
 		}
 		if dir, ok := ctxMap[t.ID]; ok {

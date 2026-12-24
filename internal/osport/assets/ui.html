@@ -229,6 +229,22 @@
   .btn-send:hover { background: #3B82F6; }
   .btn-stop { padding: 4px 9px; border-radius: 7px; background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239,68,68,0.45); color: #FCA5A5; font-size: 11px; font-weight: 600; display: none; }
   .state-working .btn-stop { display: inline-flex; }
+  button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .menu-wrap { position: relative; display: inline-flex; }
+  .pop-menu {
+    position: absolute; top: 100%; right: 0; margin-top: 4px; min-width: 176px;
+    background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 8px;
+    box-shadow: 0 10px 24px rgba(0,0,0,0.45); padding: 4px; display: none; flex-direction: column; gap: 2px; z-index: 30;
+  }
+  .pop-menu.up { top: auto; bottom: 100%; margin-top: 0; margin-bottom: 4px; }
+  .pop-menu.open { display: flex; }
+  .pop-item {
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    padding: 5px 8px; border-radius: 6px; font-size: 11px; color: var(--text); text-align: left;
+  }
+  .pop-item:hover { background: rgba(59,130,246,0.16); color: #93C5FD; }
+  .badge-err { background: var(--red); color: #fff; font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px; display: none; }
+  .badge-err.show { display: inline-block; }
   .comp-meta { display: flex; align-items: center; justify-content: space-between; margin-top: 5px; font-size: 10.5px; color: var(--dim); }
 </style>
 </head>
@@ -246,34 +262,58 @@
       <span id="timer" class="timer"></span>
     </div>
     <div class="hdr-actions">
-      <button id="btnShow" class="btn-sm primary" title="Show or Hide browser">Show</button>
-      <button id="btnMin" class="btn-icon" title="Minimize (Alt+Shift+B)">–</button>
-      <button id="btnClose" class="btn-icon close" title="Close">×</button>
+      <button id="btnShow" class="btn-sm primary" title="Show or Hide browser" aria-label="Show or Hide browser">Show</button>
+      <button id="btnCompact" class="btn-icon" title="Compact mode" aria-label="Compact mode">▾</button>
+      <button id="btnMin" class="btn-icon" title="Minimize (Alt+Shift+B)" aria-label="Minimize">–</button>
+      <button id="btnClose" class="btn-icon close" title="Close" aria-label="Close">×</button>
     </div>
   </div>
   <div class="sub-toolbar">
     <div class="sub-tools-left">
-      <button id="btnTile" class="btn-sm" title="Tile browser 72% / bxw 28%">Tile</button>
-      <button id="btnPin" class="btn-icon active" title="Always on Top">📌</button>
-      <button id="btnCompact" class="btn-icon" title="Compact mode">▾</button>
-      <button id="btnHist" class="btn-icon" title="History & Shortcuts">★</button>
-      <button id="btnProf" class="btn-icon" title="Applicant Profile">⚙</button>
+      <button id="btnPin" class="btn-icon active" title="Always on Top" aria-label="Always on Top">📌</button>
+      <button id="btnNew" class="btn-sm" title="Reset session">New</button>
     </div>
     <div class="sub-tools-right">
-      <button id="btnNew" class="btn-sm" title="Reset session">New</button>
       <span class="hotkey-hint">Alt+Shift+B</span>
+      <div class="menu-wrap">
+        <button id="btnMore" class="btn-icon" title="More tools & modes" aria-label="More tools and modes">⋯<span id="devErrBadge" class="badge-err">0</span></button>
+        <div id="overflowMenu" class="pop-menu">
+          <button id="btnApiMode" class="pop-item"><span>⚡ API Mode</span><small>REST</small></button>
+          <button id="btnDevMode" class="pop-item"><span>🔍 Dev Monitor</span><span id="devMenuBadge" class="badge-err">0</span></button>
+          <button id="btnTile" class="pop-item"><span>▣ Tile 72 / 28</span></button>
+          <button id="btnProf" class="pop-item"><span>⚙ Applicant Profile</span></button>
+          <button id="btnHist" class="pop-item"><span>★ History & Macros</span></button>
+          <div style="padding:4px 6px;border-top:1px solid var(--border);margin-top:2px">
+            <div style="font-size:10px;color:var(--dim);margin-bottom:3px">Role Pitch</div>
+            <div class="domain-seg" id="domainSeg">
+              <button data-dom="" class="sel">General</button>
+              <button data-dom="ai">AI</button>
+              <button data-dom="swe">SWE</button>
+            </div>
+          </div>
+          <div style="padding:4px 6px;border-top:1px solid var(--border);margin-top:2px">
+            <div style="font-size:10px;color:var(--dim);margin-bottom:3px">Operating Mode</div>
+            <div class="domain-seg" id="modeSeg">
+              <button data-mode="readonly">ReadOnly</button>
+              <button data-mode="safe" class="sel">Safe</button>
+              <button data-mode="auto">Auto</button>
+              <button data-mode="yolo">Yolo</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
   <div class="tab-bar">
     <button id="tabBtn" class="tab-btn"><span id="tabLabel">Active Tab: None</span><span>▾</span></button>
-    <div class="domain-seg" id="domainSeg">
-      <button data-dom="" class="sel">General</button>
-      <button data-dom="ai">AI</button>
-      <button data-dom="swe">SWE</button>
-    </div>
     <div id="tabDropdown" class="tab-dropdown"></div>
   </div>
+  <div id="modeBanner" style="display:none;padding:3px 10px;font-size:10.5px;background:rgba(245,158,11,0.14);color:#fbbf24;border-bottom:1px solid rgba(245,158,11,0.3);justify-content:space-between;align-items:center">
+    <span id="modeBannerText">Elevated mode active</span>
+    <button id="btnDropSafe" style="background:transparent;border:1px solid rgba(245,158,11,0.4);color:#fbbf24;border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer">Safe</button>
+  </div>
+  <div id="siteBadge" style="display:none;padding:2px 10px;font-size:10px;color:var(--dim);border-bottom:1px solid var(--border);white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
 
   <div id="chipsRow" class="chips-row"></div>
 
@@ -316,6 +356,26 @@
       <div class="card-hdr" style="margin-top:8px"><span>Saved Macros</span></div>
       <div id="macroList" class="steps"></div>
     </div>
+
+    <div id="apiDrawer" class="card drawer">
+      <div class="card-hdr"><span>⚡ API Mode (Tab Session)</span><button id="btnApiSend" class="btn-sm primary">Send</button></div>
+      <div style="display:flex;gap:5px">
+        <select id="apiMethod" style="background:var(--bg);border:1px solid var(--border-strong);border-radius:6px;color:var(--text);padding:4px 6px;font-size:11px">
+          <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option>
+        </select>
+        <input id="apiUrl" placeholder="/api/me or https://..." style="flex:1;background:var(--bg);border:1px solid var(--border-strong);border-radius:6px;color:var(--text);padding:4px 8px;font-size:11.5px"/>
+      </div>
+      <div class="field-row"><label>Headers (JSON or Key: Value per line)</label><textarea id="apiHeaders" rows="2" placeholder="Accept: application/json"></textarea></div>
+      <div class="field-row"><label>Body</label><textarea id="apiBody" rows="2" placeholder='{"key":"value"}'></textarea></div>
+      <div id="apiRespMeta" style="font-size:10.5px;color:var(--muted)"></div>
+      <pre id="apiRespBody" style="margin:0;max-height:140px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:10.5px;color:var(--text);white-space:pre-wrap;display:none"></pre>
+    </div>
+
+    <div id="devDrawer" class="card drawer">
+      <div class="card-hdr"><span>🔍 Dev Monitor</span><div style="display:flex;gap:4px"><button id="btnDevPoll" class="btn-sm primary">Refresh</button><button id="btnDevAuto" class="btn-sm">Live: Off</button></div></div>
+      <div id="devSummary" style="font-size:10.5px;color:var(--muted)">Click Refresh or toggle Live to stream console, network failures, and layout overflow.</div>
+      <div id="devFeed" class="tool-feed" style="display:none;max-height:160px;overflow:auto"></div>
+    </div>
   </div>
 
   <div class="composer-wrap">
@@ -323,10 +383,15 @@
       <textarea id="promptInput" rows="1" placeholder="Ask bxw to drive the browser..."></textarea>
       <div class="comp-btns">
         <input type="file" id="csvFile" accept=".csv" style="display:none"/>
-        <button id="btnCsv" class="btn-sm" title="Run CSV batch workflow">CSV</button>
-        <button id="btnAutoVoice" class="btn-sm" title="Opt-in 6s voice auto-send">Auto 6s</button>
-        <button id="btnMic" class="btn-mic" title="Voice typing (Win+H)">🎤</button>
-        <button id="btnSend" class="btn-send" title="Send (Enter)">➤</button>
+        <div class="menu-wrap">
+          <button id="btnCompMore" class="btn-icon" title="Attachments & voice options" aria-label="Attachments and voice options">＋</button>
+          <div id="compMoreMenu" class="pop-menu up">
+            <button id="btnCsv" class="pop-item"><span>📄 Run CSV Batch</span></button>
+            <button id="btnAutoVoice" class="pop-item"><span>⏱ Auto-send Voice (6s)</span><small id="autoVoiceState">Off</small></button>
+          </div>
+        </div>
+        <button id="btnMic" class="btn-mic" title="Voice typing (Win+H)" aria-label="Voice typing">🎤</button>
+        <button id="btnSend" class="btn-send" title="Send (Enter)" aria-label="Send prompt">➤</button>
       </div>
     </div>
     <div class="comp-meta">
@@ -363,22 +428,148 @@ const chipsRow = document.getElementById('chipsRow');
 
 const safeGet = (k, fallback) => { try { return JSON.parse(localStorage.getItem(k) || fallback); } catch { return JSON.parse(fallback); } };
 const safeSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
-window.onerror = (msg) => { const el = document.getElementById('statusTitle'); if (el) el.textContent = 'UI err: ' + msg; };
+window.onerror = (msg) => {
+  console.error('[bxw ui]', msg);
+  const vh = document.getElementById('voiceHint');
+  if (vh) {
+    const prev = vh.textContent;
+    vh.textContent = 'UI notice: ' + msg;
+    setTimeout(() => { if (vh.textContent.startsWith('UI notice:')) vh.textContent = prev; }, 4000);
+  }
+};
 
-let browserVisible = false, pinned = true, autoVoice = false, isWorking = false, voiceTimer = null, workStart = 0, workTicker = null;
-let selectedDomain = '', lastProfile = null, toolLog = [], promptHistory = safeGet('bxw_hist', '[]'), histIdx = promptHistory.length;
+const SITE_CHIPS = [
+  { match: 'internshala', chips: ['Filter Software / No Sales', 'Check Login', 'Fill Form'] },
+  { match: 'youtube', chips: ['Play Top Video', 'Summarize Video'] },
+  { match: 'github', chips: ['Summarize Repo', 'List Open Issues'] },
+  { match: 'wellfound', chips: ['Find Matching Jobs', 'Inspect Form'] },
+];
+
+let browserVisible = false, pinned = safeGet('bxw_pin', 'true') !== false, autoVoice = false, isWorking = false;
+let voiceTimer = null, workStart = 0, workTicker = null, workTickCount = 0, lastUpdateAt = 0;
+let selectedDomain = '', lastProfile = null, domainDrafts = {}, toolLog = [], promptHistory = safeGet('bxw_hist', '[]'), histIdx = promptHistory.length;
 let pinnedShortcuts = safeGet('bxw_pins', '[]');
+
+function setCompactUI(compact) {
+  app.classList.toggle('compact', !!compact);
+  const btn = document.getElementById('btnCompact');
+  if (btn) {
+    btn.textContent = compact ? '▴' : '▾';
+    btn.title = compact ? 'Expand' : 'Compact mode';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  safeSet('bxw_compact', !!compact);
+  post({ type: 'setCompact', compact: !!compact });
+}
+
+function clearMicState() {
+  clearInterval(voiceTimer);
+  document.getElementById('btnMic').classList.remove('listening');
+  document.getElementById('voiceHint').textContent = 'Enter to send · Shift+Enter newline · ↑↓ history';
+}
+
+document.getElementById('btnPin').classList.toggle('active', pinned);
+if (!pinned) post({ type: 'pin', onTop: false });
+if (safeGet('bxw_compact', 'false') === true) setCompactUI(true);
 
 document.getElementById('header').addEventListener('mousedown', (e) => {
   if (e.target.closest('button')) return;
   post({ type: 'drag' });
+});
+document.getElementById('header').addEventListener('dblclick', (e) => {
+  if (e.target.closest('button')) return;
+  if (app.classList.contains('compact')) setCompactUI(false);
 });
 document.getElementById('btnShow').onclick = () => {
   browserVisible = !browserVisible;
   document.getElementById('btnShow').textContent = browserVisible ? 'Hide' : 'Show';
   post({ type: browserVisible ? 'showBrowser' : 'hideBrowser' });
 };
+const overflowMenu = document.getElementById('overflowMenu');
+const compMoreMenu = document.getElementById('compMoreMenu');
+const closeMenus = () => { overflowMenu.classList.remove('open'); compMoreMenu.classList.remove('open'); };
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.menu-wrap')) closeMenus();
+});
+document.getElementById('btnMore').onclick = (e) => {
+  e.stopPropagation();
+  compMoreMenu.classList.remove('open');
+  overflowMenu.classList.toggle('open');
+};
+document.getElementById('btnCompMore').onclick = (e) => {
+  e.stopPropagation();
+  overflowMenu.classList.remove('open');
+  compMoreMenu.classList.toggle('open');
+};
+document.getElementById('btnApiMode').onclick = () => {
+  closeMenus();
+  document.getElementById('apiDrawer').classList.toggle('open');
+};
+let devWatchTimer = null;
+document.getElementById('btnDevMode').onclick = () => {
+  closeMenus();
+  const dd = document.getElementById('devDrawer');
+  dd.classList.toggle('open');
+  if (dd.classList.contains('open')) post({ type: 'devWatchPoll' });
+};
+document.getElementById('btnDevPoll').onclick = () => post({ type: 'devWatchPoll' });
+document.getElementById('btnDevAuto').onclick = () => {
+  const b = document.getElementById('btnDevAuto');
+  if (devWatchTimer) {
+    clearInterval(devWatchTimer); devWatchTimer = null; b.textContent = 'Live: Off';
+  } else {
+    post({ type: 'devWatchPoll' });
+    devWatchTimer = setInterval(() => post({ type: 'devWatchPoll' }), 2500);
+    b.textContent = 'Live: On';
+  }
+};
+document.getElementById('btnApiSend').onclick = () => {
+  const method = document.getElementById('apiMethod').value;
+  const url = document.getElementById('apiUrl').value.trim();
+  const headers = document.getElementById('apiHeaders').value;
+  const body = document.getElementById('apiBody').value;
+  if (!url) return;
+  document.getElementById('apiRespMeta').textContent = 'Sending ' + method + '...';
+  post({ type: 'apiRequest', method, url, headers, body });
+};
+window.__bxwApiResult = (res) => {
+  const meta = document.getElementById('apiRespMeta');
+  const pre = document.getElementById('apiRespBody');
+  if (!res) return;
+  if (res.error) {
+    meta.textContent = 'Error: ' + res.error;
+    pre.style.display = 'none';
+    return;
+  }
+  meta.textContent = `HTTP ${res.status || 0} · ${res.duration_ms || 0}ms`;
+  pre.style.display = 'block';
+  pre.textContent = res.body || '';
+};
+window.__bxwDevWatch = (rep) => {
+  if (!rep) return;
+  const errCount = (rep.console_errors?.length || 0) + (rep.network_failures?.length || 0) + (rep.layout?.horizontal_overflow ? 1 : 0) + (rep.layout?.broken_images?.length || 0);
+  [document.getElementById('devErrBadge'), document.getElementById('devMenuBadge')].forEach(el => {
+    if (!el) return;
+    el.textContent = String(errCount);
+    el.classList.toggle('show', errCount > 0);
+  });
+  const lines = [];
+  (rep.console_errors || []).forEach(e => lines.push('[console.error] ' + (e.text || JSON.stringify(e))));
+  (rep.network_failures || []).forEach(n => lines.push(`[net ${n.status || 'ERR'}] ${n.method || ''} ${n.url || ''}`));
+  if (rep.layout?.horizontal_overflow) lines.push(`[layout] horizontal overflow (${rep.layout.scroll_width}px > ${rep.layout.viewport_width}px) on ${rep.layout.url || ''}`);
+  (rep.layout?.broken_images || []).forEach(src => lines.push('[broken img] ' + src));
+  document.getElementById('devSummary').textContent = lines.length ? `${lines.length} issue(s) detected on ${rep.layout?.url || 'tab'}` : `Clean (${rep.layout?.url || 'tab'}) — 0 errors`;
+  const feed = document.getElementById('devFeed');
+  if (lines.length) {
+    feed.style.display = 'block';
+    feed.textContent = lines.slice(0, 15).join('\n');
+  } else {
+    feed.style.display = 'none';
+  }
+};
+
 document.getElementById('btnTile').onclick = () => {
+  closeMenus();
   browserVisible = true;
   document.getElementById('btnShow').textContent = 'Hide';
   post({ type: 'tile' });
@@ -386,27 +577,35 @@ document.getElementById('btnTile').onclick = () => {
 document.getElementById('btnPin').onclick = () => {
   pinned = !pinned;
   document.getElementById('btnPin').classList.toggle('active', pinned);
+  safeSet('bxw_pin', pinned);
   post({ type: 'pin', onTop: pinned });
 };
 document.getElementById('btnCompact').onclick = () => {
-  const isCompact = app.classList.toggle('compact');
-  post({ type: 'setCompact', compact: isCompact });
+  setCompactUI(!app.classList.contains('compact'));
 };
 document.getElementById('btnNew').onclick = () => {
   toolLog = [];
   isWorking = false;
   btnSend.disabled = false;
+  browserVisible = false;
+  document.getElementById('btnShow').textContent = 'Show';
+  clearMicState();
+  clearInterval(workTicker); workTicker = null; workStart = 0;
   timerEl.textContent = '';
   planProg.style.width = '0%';
   toolFeed.style.display = 'none';
   toolFeed.textContent = '';
   stepsCard.style.display = 'none';
+  detailCard.className = 'card';
   detailCard.style.display = 'none';
   previewImg.style.display = 'none';
   post({ type: 'reset' });
 };
 document.getElementById('btnMin').onclick = () => post({ type: 'minimize' });
-document.getElementById('btnClose').onclick = () => post({ type: 'close' });
+document.getElementById('btnClose').onclick = () => {
+  if (isWorking && !confirm('A task is still running. Close bxw overlay?')) return;
+  post({ type: 'close' });
+};
 document.getElementById('btnStop').onclick = () => {
   statusTitle.textContent = 'Cancelling...';
   document.getElementById('btnStop').disabled = true;
@@ -421,11 +620,12 @@ document.getElementById('btnProf').onclick = () => {
 document.getElementById('btnSaveProf').onclick = () => {
   const locs = document.getElementById('pPrefLocs').value.split(',').map(s => s.trim()).filter(Boolean);
   const domKey = selectedDomain || 'ai';
-  const aiPitch = { resume_path: document.getElementById('pAiResume').value.trim() };
-  const swePitch = { resume_path: document.getElementById('pSweResume').value.trim() };
-  const activePitch = domKey === 'swe' ? swePitch : aiPitch;
-  activePitch.skills = document.getElementById('pSkills').value.trim();
-  activePitch.projects = document.getElementById('pProjects').value.split('\n').map(s => s.trim()).filter(Boolean);
+  domainDrafts[domKey] = {
+    skills: document.getElementById('pSkills').value.trim(),
+    projects: document.getElementById('pProjects').value.split('\n').map(s => s.trim()).filter(Boolean)
+  };
+  const aiPitch = { resume_path: document.getElementById('pAiResume').value.trim(), ...(domainDrafts.ai || {}) };
+  const swePitch = { resume_path: document.getElementById('pSweResume').value.trim(), ...(domainDrafts.swe || {}) };
   const patch = {
     personal: {
       name: document.getElementById('pName').value,
@@ -487,20 +687,32 @@ document.getElementById('tabBtn').onclick = () => {
 
 document.querySelectorAll('#domainSeg button').forEach(b => {
   b.onclick = () => {
+    const prevKey = selectedDomain || 'ai';
+    domainDrafts[prevKey] = {
+      skills: document.getElementById('pSkills').value.trim(),
+      projects: document.getElementById('pProjects').value.split('\n').map(s => s.trim()).filter(Boolean)
+    };
     document.querySelectorAll('#domainSeg button').forEach(x => x.classList.remove('sel'));
     b.classList.add('sel');
     selectedDomain = b.dataset.dom;
     document.getElementById('domainHint').textContent = 'Pitch: ' + (selectedDomain ? selectedDomain.toUpperCase() : 'General');
+    const nextKey = selectedDomain || 'ai';
+    const nextDraft = domainDrafts[nextKey] || lastProfile?.role_pitches?.[nextKey] || {};
+    document.getElementById('pSkills').value = nextDraft.skills || '';
+    document.getElementById('pProjects').value = (nextDraft.projects || []).join('\n');
   };
 });
 
 document.getElementById('btnAutoVoice').onclick = () => {
   autoVoice = !autoVoice;
-  document.getElementById('btnAutoVoice').classList.toggle('active', autoVoice);
+  document.getElementById('autoVoiceState').textContent = autoVoice ? 'On' : 'Off';
+  closeMenus();
 };
 document.getElementById('btnMic').onclick = () => {
+  clearInterval(voiceTimer);
   document.getElementById('btnMic').classList.add('listening');
   document.getElementById('voiceHint').textContent = autoVoice ? 'Listening (auto-send in 6s)...' : 'Listening — press Enter or Send';
+  voiceTimer = setTimeout(clearMicState, 30000);
   post({ type: 'mic' });
   promptEl.focus();
 };
@@ -522,7 +734,11 @@ promptEl.addEventListener('input', () => {
     }, 1000);
   }
 });
+promptEl.addEventListener('blur', () => {
+  if (document.getElementById('btnMic').classList.contains('listening')) clearMicState();
+});
 promptEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { clearMicState(); return; }
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
   else if (e.key === 'ArrowUp' && promptEl.selectionStart === 0) {
     if (histIdx > 0) { histIdx--; promptEl.value = promptHistory[histIdx] || ''; autoResize(); }
@@ -555,10 +771,8 @@ function sendPrompt(override) {
 
 function updateChips(url) {
   const u = (url || '').toLowerCase();
-  let chips = ['Summarize Page', 'Inspect Form'];
-  if (u.includes('internshala')) chips = ['Filter Software / No Sales', 'Check Login', 'Fill Form'];
-  else if (u.includes('youtube')) chips = ['Play Top Video', 'Summarize Video'];
-  else if (u.includes('github')) chips = ['Summarize Repo', 'List Open Issues'];
+  const matched = SITE_CHIPS.find(s => u.includes(s.match));
+  const chips = matched ? matched.chips : ['Summarize Page', 'Inspect Form'];
   chipsRow.innerHTML = '';
   (pinnedShortcuts || []).slice(0, 3).forEach(p => {
     const btn = document.createElement('button');
@@ -598,21 +812,79 @@ function renderHistory() {
   });
 }
 
+let yoloConfirmed = false;
+function applyModeUI(mode) {
+  document.querySelectorAll('#modeSeg button').forEach(b => {
+    b.classList.toggle('sel', b.dataset.mode === mode);
+  });
+  const banner = document.getElementById('modeBanner');
+  const txt = document.getElementById('modeBannerText');
+  if (!banner || !txt) return;
+  if (mode === 'auto' || mode === 'yolo') {
+    banner.style.display = 'flex';
+    txt.textContent = mode === 'yolo'
+      ? 'YOLO mode: soft guardrails auto-granted (passwords & redaction still locked)'
+      : 'AUTO mode: session-scoped soft grants active';
+  } else {
+    banner.style.display = 'none';
+  }
+}
+document.querySelectorAll('#modeSeg button').forEach(btn => {
+  btn.onclick = () => {
+    const m = btn.dataset.mode;
+    if (m === 'yolo' && !yoloConfirmed) {
+      if (!confirm('Enable YOLO mode? Soft guardrails (uploads, submits, downloads) will auto-approve. Passwords & secret redaction stay enforced.')) return;
+      yoloConfirmed = true;
+    }
+    applyModeUI(m);
+    post({ type: 'setMode', mode: m });
+  };
+});
+const btnDropSafe = document.getElementById('btnDropSafe');
+if (btnDropSafe) btnDropSafe.onclick = () => { applyModeUI('safe'); post({ type: 'setMode', mode: 'safe' }); };
+
 window.__bxwUpdate = (state) => {
+  lastUpdateAt = Date.now();
   isWorking = (state.kind === 'working');
   btnSend.disabled = isWorking;
-  app.className = 'app state-' + (state.kind || 'idle') + (app.classList.contains('compact') ? ' compact' : '');
+  ['state-idle', 'state-working', 'state-done', 'state-needs_context', 'state-guardrail', 'state-error', 'state-cached'].forEach(c => app.classList.remove(c));
+  app.classList.add('state-' + (state.kind || 'idle'));
+  if ((state.kind === 'needs_context' || state.kind === 'guardrail' || state.detail) && app.classList.contains('compact')) {
+    setCompactUI(false);
+  }
+  if (typeof state.browser_visible === 'boolean') {
+    browserVisible = state.browser_visible;
+    document.getElementById('btnShow').textContent = browserVisible ? 'Hide' : 'Show';
+  }
   statusTitle.textContent = state.title || 'Ready';
   if (state.active_tab) tabLabel.textContent = 'Tab: ' + state.active_tab;
-  if (state.active_url !== undefined) updateChips(state.active_url || state.active_tab);
+  if (state.active_url !== undefined) {
+    updateChips(state.active_url || state.active_tab);
+    post({ type: 'getSiteBadge', tabId: state.active_tab || '' });
+  }
+  if (state.mode) applyModeUI(state.mode);
+  if (state.siteBadge !== undefined) {
+    const sb = document.getElementById('siteBadge');
+    if (sb) {
+      sb.textContent = state.siteBadge || '';
+      sb.style.display = state.siteBadge ? 'block' : 'none';
+    }
+  }
 
   if (state.kind === 'working') {
     if (!workStart) {
       workStart = Date.now();
+      workTickCount = 0;
       workTicker = setInterval(() => {
+        workTickCount++;
         const s = Math.floor((Date.now() - workStart) / 1000);
         timerEl.textContent = String(Math.floor(s/60)).padStart(2,'0') + ':' + String(s%60).padStart(2,'0');
-        if (!browserVisible) post({ type: 'requestPreview' });
+        if (!browserVisible && workTickCount % 4 === 0) post({ type: 'requestPreview' });
+        if (Date.now() - lastUpdateAt > 35000) {
+          isWorking = false;
+          btnSend.disabled = false;
+          statusTitle.textContent = 'Stalled? Click New or retry';
+        }
       }, 1000);
     }
   } else {
@@ -733,6 +1005,12 @@ window.__bxwUpdate = (state) => {
             quickReplies.innerHTML = '';
           }
         };
+        const ao = document.createElement('button'); ao.className = 'btn-sm'; ao.textContent = 'Allow once';
+        ao.onclick = () => handleApprove('approveOnce', 'once');
+        quickReplies.appendChild(ao);
+        const as = document.createElement('button'); as.className = 'btn-sm'; as.textContent = 'Allow session';
+        as.onclick = () => handleApprove('approveSession', 'session');
+        quickReplies.appendChild(as);
         const aa = document.createElement('button'); aa.className = 'btn-sm primary'; aa.textContent = 'Always Allow (this site)';
         aa.onclick = () => handleApprove('approveAlways', 'always');
         quickReplies.appendChild(aa);

@@ -16,6 +16,8 @@ import (
 	"bxw/internal/applicant"
 	"bxw/internal/browser"
 	"bxw/internal/cache"
+	"bxw/internal/config"
+	"bxw/internal/cron"
 	"bxw/internal/daemon"
 	"bxw/internal/exit"
 	"bxw/internal/history"
@@ -137,6 +139,11 @@ func serveMCP(in io.Reader, out io.Writer) error {
 		wg.Add(1)
 		go func(msg rpcMsg) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					send(rpcMsg{ID: msg.ID, Error: &rpcError{-32603, fmt.Sprintf("internal error: %v", r)}})
+				}
+			}()
 			send(handleMCP(msg, tools, byName))
 		}(m)
 	}
@@ -434,6 +441,11 @@ func mcpTools() []mcpTool {
 							"url":          argString(args, "url"),
 							"real_profile": false,
 						}); lerr == nil {
+							if prof := argString(args, "profile"); prof != "" {
+								if retryData, rerr := daemon.Call(bName, "open", callArgs); rerr == nil {
+									return string(retryData), nil
+								}
+							}
 							if tabs, terr := daemon.Call(bName, "list_tabs", nil); terr == nil {
 								return string(tabs), nil
 							}
@@ -540,31 +552,44 @@ func mcpTools() []mcpTool {
 				waitArgs := map[string]any{
 					"tab": argString(args, "tab"),
 				}
+				condCount := 0
 				if s := argString(args, "selector"); s != "" {
 					waitArgs["selector"] = s
+					condCount++
 				}
 				if t := argString(args, "text"); t != "" {
 					waitArgs["text"] = t
+					condCount++
 				}
 				if g := argString(args, "gone"); g != "" {
 					waitArgs["gone"] = g
+					condCount++
 				}
 				if stable {
 					waitArgs["stable"] = true
+					condCount++
 				}
 				if netIdle {
 					waitArgs["network_idle"] = true
+					condCount++
 				}
 				if load {
 					waitArgs["load"] = true
+					condCount++
 				}
 				if ms > 0 {
 					waitArgs["ms"] = ms
+					condCount++
+				}
+				if condCount != 1 {
+					return "", exit.New(exit.Validation, "exactly one of selector, text, gone, stable, network_idle, load, or ms must be specified")
 				}
 				if toStr := argString(args, "timeout"); toStr != "" {
-					if dur, err := time.ParseDuration(toStr); err == nil {
-						waitArgs["timeout_ms"] = int(dur.Milliseconds())
+					dur, perr := time.ParseDuration(toStr)
+					if perr != nil || dur <= 0 {
+						return "", exit.New(exit.Validation, "invalid timeout duration %q", toStr)
 					}
+					waitArgs["timeout_ms"] = int(dur.Milliseconds())
 				}
 				data, err := daemon.Call(bName, "wait", waitArgs)
 				if err != nil {
@@ -1389,6 +1414,8 @@ func mcpTools() []mcpTool {
 					"headless":     boolean("Run browser in headless mode (default: false)."),
 					"url":          str("Initial URL to open (default: about:blank)."),
 					"real_profile": boolean("Launch with real profile (Brave only; blocked on Chrome/Edge 136+)."),
+					"proxy_server": str("Optional proxy URL (e.g. 'http://127.0.0.1:8888')."),
+					"viewport":     str("Optional window size (e.g. '1280x800')."),
 				},
 			},
 			run: func(args map[string]any) (string, error) {
@@ -1398,15 +1425,25 @@ func mcpTools() []mcpTool {
 				}
 				headless, _ := args["headless"].(bool)
 				realProfile, _ := args["real_profile"].(bool)
+				if realProfile && bName != "brave" {
+					return "", exit.New(exit.User, "real_profile remote debugging is blocked on %s by Chromium 136+; omit real_profile or use brave", bName)
+				}
 				targetURL := argString(args, "url")
 				if targetURL == "" {
 					targetURL = "about:blank"
 				}
-				data, err := daemon.Call(bName, "launch", map[string]any{
+				launchArgs := map[string]any{
 					"headless":     headless,
 					"url":          targetURL,
 					"real_profile": realProfile,
-				})
+				}
+				if px := argString(args, "proxy_server"); px != "" {
+					launchArgs["proxy_server"] = px
+				}
+				if vp := argString(args, "viewport"); vp != "" {
+					launchArgs["viewport"] = vp
+				}
+				data, err := daemon.Call(bName, "launch", launchArgs)
 				if err != nil {
 					return "", err
 				}
@@ -1802,6 +1839,482 @@ func mcpTools() []mcpTool {
 					return "", err
 				}
 				out, _ := json.MarshalIndent(updated, "", "  ")
+				return string(out), nil
+			},
+		},
+		{
+			Name:        "dev_mode",
+			Description: "Get or toggle bxw dev mode (allows localhost/127.0.0.1 navigation and enables DevTools route/layout/storage/network auditing).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"enabled": boolean("Set true to enable dev mode, false to disable; omit to read current status."),
+				},
+			},
+			run: func(args map[string]any) (string, error) {
+				if _, ok := args["enabled"]; ok {
+					on := argBool(args, "enabled")
+					if err := config.SetDevMode(on); err != nil {
+						return "", err
+					}
+					return fmt.Sprintf(`{"dev_mode": %t}`, on), nil
+				}
+				return fmt.Sprintf(`{"dev_mode": %t}`, config.IsDevMode()), nil
+			},
+		},
+		{
+			Name:        "dev_report",
+			Description: "Capture a full DevTools audit for a tab: layout/horizontal overflow, broken images, discovered same-origin routes, console errors/warnings, failed network requests, localStorage/sessionStorage/cookies, and Web Vitals performance.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tab"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "dev_report", map[string]any{"tab": argString(args, "tab")})
+				if err != nil {
+					return "", err
+				}
+				return wrapMCPWebOutput(bName, resolveTabOrigin(bName, argString(args, "tab")), string(data)), nil
+			},
+		},
+		{
+			Name:        "dev_sweep",
+			Description: "Navigate across multiple app routes on a local/dev server (desktop or mobile viewport) and report per-route horizontal overflow, broken images, console errors, and HTTP 4xx/5xx network failures.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":      str("Tab ID."),
+					"base_url": str("Base URL (e.g. 'http://127.0.0.1:4173')."),
+					"routes":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of routes to audit (e.g. ['/', '/login', '/dashboard'])."},
+					"mobile":   boolean("Emulate 390x844 mobile touch viewport during sweep."),
+					"browser":  str("Browser name."),
+				},
+				"required": []string{"tab", "base_url", "routes"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "dev_sweep", map[string]any{
+					"tab":      argString(args, "tab"),
+					"base_url": argString(args, "base_url"),
+					"routes":   args["routes"],
+					"mobile":   argBool(args, "mobile"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "dev_watch_start",
+			Description: "Enable dev mode and capture initial baseline for live console/network/layout monitoring on a tab.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID."),
+					"console": str("Console level filter: 'errors', 'warnings', or 'all'."),
+					"network": str("Network filter: 'failures' or 'all'."),
+					"layout":  boolean("Check horizontal overflow and broken images."),
+					"monitor": str("Optional monitor_diff state name for quiet change-only polling."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tab"},
+			},
+			run: func(args map[string]any) (string, error) {
+				_ = config.SetDevMode(true)
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "dev_watch_poll", map[string]any{
+					"tab":     argString(args, "tab"),
+					"console": argString(args, "console"),
+					"network": argString(args, "network"),
+					"layout":  argBool(args, "layout"),
+					"quiet":   true,
+					"monitor": argString(args, "monitor"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "dev_watch_poll",
+			Description: "Poll live console errors, failed network requests, and layout regressions on a tab (supports quiet change-only diffing).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID."),
+					"console": str("Console level filter: 'errors', 'warnings', or 'all'."),
+					"network": str("Network filter: 'failures' or 'all'."),
+					"layout":  boolean("Check horizontal overflow and broken images."),
+					"quiet":   boolean("Diff against last-seen state via internal/monitor."),
+					"monitor": str("Optional monitor_diff state name."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tab"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "dev_watch_poll", map[string]any{
+					"tab":     argString(args, "tab"),
+					"console": argString(args, "console"),
+					"network": argString(args, "network"),
+					"layout":  argBool(args, "layout"),
+					"quiet":   argBool(args, "quiet"),
+					"monitor": argString(args, "monitor"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "api",
+			Description: "Send an HTTP API request reusing the tab's authenticated browser session (in_page=true default) or raw HTTP client (raw=true). Mutating methods require api_write approval.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID (for in-page authenticated fetch)."),
+					"method":  str("HTTP method: GET, POST, PUT, PATCH, DELETE."),
+					"url":     str("Endpoint URL or relative path (e.g. '/api/me')."),
+					"headers": map[string]any{"type": "object", "description": "Optional HTTP headers map."},
+					"query":   map[string]any{"type": "object", "description": "Optional query parameters map."},
+					"body":    str("Optional request body string."),
+					"raw":     boolean("Use daemon HTTP client instead of in-page fetch."),
+					"save":    str("Optional collection name to save request."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"method", "url"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "api", map[string]any{
+					"tab":     argString(args, "tab"),
+					"method":  argString(args, "method"),
+					"url":     argString(args, "url"),
+					"headers": args["headers"],
+					"query":   args["query"],
+					"body":    argString(args, "body"),
+					"raw":     argBool(args, "raw"),
+					"in_page": !argBool(args, "raw"),
+					"save":    argString(args, "save"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "api_replay",
+			Description: "Replay a previously captured network request by req_id from `network`, optionally overriding the request body.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":     str("Tab ID."),
+					"req_id":  str("Captured network request ID."),
+					"body":    str("Optional replacement request body."),
+					"raw":     boolean("Replay via daemon HTTP client instead of in-page fetch."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tab", "req_id"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				data, err := daemon.Call(bName, "api_replay", map[string]any{
+					"tab":     argString(args, "tab"),
+					"req_id":  argString(args, "req_id"),
+					"body":    argString(args, "body"),
+					"raw":     argBool(args, "raw"),
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "visit",
+			Description: "Open and inspect multiple URLs concurrently in parallel tabs (bounded by max, default 4, cap 8), returning compact digests or snapshots in input order with shared chrome deduplicated.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"urls": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "List of URLs to visit concurrently.",
+					},
+					"max":     number("Max concurrent tabs (default 4, cap 8)."),
+					"do":      str("Per-tab action: 'read' (default, returns structured digest), 'snapshot', 'query:<expr>', or 'eval:<expr>'."),
+					"budget":  number("Per-tab token budget for digest/snapshot."),
+					"full":    boolean("Return full text/snapshot instead of compact digest or memoized baseline."),
+					"close":   boolean("Close each tab after capturing."),
+					"timeout": str("Per-tab deadline duration (e.g. '20s')."),
+					"profile": str("Optional Chrome profile name."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"urls"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				doAction := argString(args, "do")
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(doAction)), "eval:") && os.Getenv("BXW_ALLOW_EVAL") != "1" {
+					return "", exit.New(exit.Permission, "eval is disabled in safe MCP mode (set BXW_ALLOW_EVAL=1 to enable)")
+				}
+				maxConc, _ := strconv.Atoi(argString(args, "max"))
+				budget, _ := strconv.Atoi(argString(args, "budget"))
+				callArgs := map[string]any{
+					"urls":    args["urls"],
+					"max":     maxConc,
+					"do":      doAction,
+					"budget":  budget,
+					"full":    argBool(args, "full"),
+					"close":   argBool(args, "close"),
+					"profile": argString(args, "profile"),
+				}
+				if ts := argString(args, "timeout"); ts != "" {
+					if d, err := time.ParseDuration(ts); err == nil && d > 0 {
+						callArgs["timeout_ms"] = int(d.Milliseconds())
+					}
+				}
+				data, err := daemon.Call(bName, "visit", callArgs)
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "batch",
+			Description: "Run heterogeneous browser tasks concurrently across tabs (read, snapshot, query, click, fill, upload, eval), bounded by max (default 4, cap 8). Blocked lanes park as waiting_user without stalling other lanes.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tasks": map[string]any{
+						"type":        "array",
+						"description": "Array of {tab, url, do, budget, full, close, profile} task objects.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"tab":     str("Existing tab ID or 'new' (default: open new tab)."),
+								"url":     str("URL to open or navigate to."),
+								"do":      str("Action: read | snapshot | query:<...> | click:<ref> | fill:<ref>=<val>[,...] | upload:<ref>=<file> | eval:<expr>."),
+								"budget":  number("Per-task token budget."),
+								"full":    boolean("Full output mode."),
+								"close":   boolean("Close tab after task completes."),
+								"profile": str("Optional profile name."),
+							},
+						},
+					},
+					"max":     number("Max concurrent tabs (default 4, cap 8)."),
+					"timeout": str("Per-task deadline duration (e.g. '20s')."),
+					"browser": str("Browser name."),
+				},
+				"required": []string{"tasks"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				if rawTasks, ok := args["tasks"].([]any); ok {
+					for _, item := range rawTasks {
+						if m, ok := item.(map[string]any); ok {
+							if doStr, _ := m["do"].(string); strings.HasPrefix(strings.ToLower(strings.TrimSpace(doStr)), "eval:") && os.Getenv("BXW_ALLOW_EVAL") != "1" {
+								return "", exit.New(exit.Permission, "eval is disabled in safe MCP mode (set BXW_ALLOW_EVAL=1 to enable)")
+							}
+						}
+					}
+				}
+				maxConc, _ := strconv.Atoi(argString(args, "max"))
+				callArgs := map[string]any{
+					"tasks": args["tasks"],
+					"max":   maxConc,
+				}
+				if ts := argString(args, "timeout"); ts != "" {
+					if d, err := time.ParseDuration(ts); err == nil && d > 0 {
+						callArgs["timeout_ms"] = int(d.Milliseconds())
+					}
+				}
+				data, err := daemon.Call(bName, "batch", callArgs)
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "research",
+			Description: "Open an ephemeral background search tab, extract top search results (and optionally fetch digests of top result pages concurrently), then close all side tabs.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":       str("Search query."),
+					"read":        boolean("Fetch compact digests of top result pages concurrently."),
+					"max_results": number("Number of top results (default 3, cap 6)."),
+					"browser":     str("Browser name."),
+				},
+				"required": []string{"query"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				maxRes, _ := strconv.Atoi(argString(args, "max_results"))
+				data, err := daemon.Call(bName, "research", map[string]any{
+					"query":       argString(args, "query"),
+					"read":        argBool(args, "read"),
+					"max_results": maxRes,
+				})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "set_mode",
+			Description: "Get or set bxw operating mode (readonly, safe, auto, yolo). Hard guardrails (passwords, secret redaction) stay enforced in every mode.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mode":    str("Mode to set: 'readonly', 'safe', 'auto', or 'yolo'. Omit to query current mode."),
+					"browser": str("Browser name."),
+				},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				m := argString(args, "mode")
+				if m == "" {
+					data, err := daemon.Call(bName, "get_mode", nil)
+					if err != nil {
+						return "", err
+					}
+					return string(data), nil
+				}
+				data, err := daemon.Call(bName, "set_mode", map[string]any{"mode": m})
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+		},
+		{
+			Name:        "cron_add",
+			Description: "Create a persistent scheduled cron job (e.g. '0 8 * * *', '@hourly', '@every 30m') for local or online headless runs with optional change-only quiet mode and webhook notifications.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":         str("Human-readable job name."),
+					"schedule":     str("Cron expression ('0 8 * * *', '@daily', '@hourly', '@every 30m')."),
+					"goal":         str("Goal prompt to execute."),
+					"url":          str("Optional starting URL."),
+					"browser":      str("Browser name (default: chrome)."),
+					"headless":     boolean("Run headless (recommended for online/server hosting)."),
+					"auto_mode":    boolean("Use auto mode for soft capabilities."),
+					"monitor_name": str("Optional monitor_diff state name."),
+					"webhook_url":  str("Optional webhook URL to notify on changes or errors."),
+					"quiet":        boolean("Stay silent (skip webhook) when NO_CHANGE."),
+				},
+				"required": []string{"schedule", "goal"},
+			},
+			run: func(args map[string]any) (string, error) {
+				job, err := cron.Add(cron.Job{
+					Name:        argString(args, "name"),
+					Schedule:    argString(args, "schedule"),
+					Goal:        argString(args, "goal"),
+					URL:         argString(args, "url"),
+					Browser:     argString(args, "browser"),
+					Headless:    argBool(args, "headless"),
+					AutoMode:    argBool(args, "auto_mode"),
+					MonitorName: argString(args, "monitor_name"),
+					WebhookURL:  argString(args, "webhook_url"),
+					Quiet:       argBool(args, "quiet"),
+				})
+				if err != nil {
+					return "", exit.New(exit.Validation, "%v", err)
+				}
+				out, _ := json.MarshalIndent(job, "", "  ")
+				return string(out), nil
+			},
+		},
+		{
+			Name:        "cron_list",
+			Description: "List all scheduled bxw cron jobs with next_run_at, last_run_at, and last_status.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			run: func(args map[string]any) (string, error) {
+				jobs, err := cron.List()
+				if err != nil {
+					return "", err
+				}
+				out, _ := json.MarshalIndent(jobs, "", "  ")
+				return string(out), nil
+			},
+		},
+		{
+			Name:        "cron_remove",
+			Description: "Remove a scheduled bxw cron job by ID or name.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"id": str("Job ID or name.")},
+				"required":   []string{"id"},
+			},
+			run: func(args map[string]any) (string, error) {
+				ok, err := cron.Remove(argString(args, "id"))
+				if err != nil {
+					return "", err
+				}
+				if !ok {
+					return "", exit.New(exit.NotFound, "cron job %q not found", argString(args, "id"))
+				}
+				return fmt.Sprintf(`{"removed": %q}`, argString(args, "id")), nil
+			},
+		},
+		{
+			Name:        "cron_run",
+			Description: "Trigger a saved cron job immediately.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"id": str("Job ID or name.")},
+				"required":   []string{"id"},
+			},
+			run: func(args map[string]any) (string, error) {
+				res, err := cron.RunJob(context.Background(), argString(args, "id"), executeCronJob)
+				if err != nil {
+					return "", err
+				}
+				out, _ := json.MarshalIndent(res, "", "  ")
 				return string(out), nil
 			},
 		},

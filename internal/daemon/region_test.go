@@ -215,8 +215,9 @@ func TestC4RegionMemoizationIntegration(t *testing.T) {
 		t.Fatalf("eval mutation: %v", err)
 	}
 
-	// 3. Second full snapshot: nav and footer should be memoized, main re-expands
-	snap2, err := d.snapshot(tabID, true, "", "", 0, 10*time.Second)
+	// 3. Second snapshot (with tab diff baseline cleared so full tree renders with C4 region memoization)
+	_ = DeleteTabState(d.br.Name, tabID)
+	snap2, err := d.snapshot(tabID, false, "", "", 0, 10*time.Second)
 	if err != nil {
 		t.Fatalf("second snapshot failed: %v", err)
 	}

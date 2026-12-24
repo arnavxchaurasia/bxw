@@ -30,7 +30,7 @@ history_days = 60
 
 	// Direct parsing check
 	cfg := Default()
-	if cfg.DefaultBrowser != "edge" {
-		t.Errorf("expected default edge, got %s", cfg.DefaultBrowser)
+	if cfg.DefaultBrowser != "chrome" {
+		t.Errorf("expected default chrome, got %s", cfg.DefaultBrowser)
 	}
 }

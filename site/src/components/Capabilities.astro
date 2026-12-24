@@ -1,0 +1,42 @@
+---
+import Term from './Term.astro';
+import { CAPABILITIES, BROWSERS } from '../data/site';
+---
+
+<section class="section" id="capabilities" aria-labelledby="capabilities-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 02</span><span aria-hidden="true">/</span><span>what it does</span></p>
+      <h2 class="sec-title" id="capabilities-title">Four jobs. Each one answered by a command.</h2>
+      <p class="sec-note">No icon cards — every claim below is a real transcript with the command that produced it.</p>
+    </div>
+
+    <div>
+      {
+        CAPABILITIES.map((c) => (
+          <article class="cap" id={`cap-${c.id}`}>
+            <div class="cap-head">
+              <span class="cap-idx" aria-hidden="true">{c.idx}</span>
+              <h3 class="cap-title">{c.title}</h3>
+              <p class="cap-prose">{c.prose}</p>
+              {c.id === 'discover' && (
+                <div class="browsers" aria-label="Detected browsers">
+                  {BROWSERS.map((b) => (
+                    <span class="bmark"><i class={b.cls} aria-hidden="true"></i>{b.name}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <Term
+              id={`cap-term-${c.id}`}
+              title={c.termTitle}
+              lines={c.lines}
+              caret={c.id === 'debug'}
+              label={`Copy commands from the ${c.title.toLowerCase()} transcript`}
+            />
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>

@@ -43,9 +43,10 @@ type PromptResult struct {
 	ActiveTab  string       `json:"active_tab,omitempty"`
 	ActiveURL  string       `json:"active_url,omitempty"`
 	ToolEvent  string       `json:"tool_event,omitempty"`
-	Origin     string       `json:"origin,omitempty"`
-	BlockedCap string       `json:"blocked_cap,omitempty"`
-	Steps      []StepItem   `json:"steps,omitempty"`
+	Origin         string       `json:"origin,omitempty"`
+	BlockedCap     string       `json:"blocked_cap,omitempty"`
+	BrowserVisible *bool        `json:"browser_visible,omitempty"`
+	Steps          []StepItem   `json:"steps,omitempty"`
 	Tabs       []TabSummary `json:"tabs,omitempty"`
 }
 
@@ -60,10 +61,14 @@ type OverlayPrompt struct {
 	Urgent           bool   // false = subtle accent (launch), true = amber accent (CAPTCHA / review)
 	Origin           string
 	BlockedCap       string
+	Mode             string
 	OnPrompt         func(prompt string, onProgress func(res PromptResult)) PromptResult
 	OnCancel         func()
 	OnSwitchTab      func(tabID string)
+	OnSetMode        func(mode string) string
+	OnSiteBadge      func(tabID string) string
 	OnApproveOnce    func(origin, cap string)
+	OnApproveSession func(origin, cap string)
 	OnApproveAlways  func(origin, cap string)
 	OnSaveProfile    func(jsonStr string) error
 	OnGetProfile     func() string
@@ -75,6 +80,8 @@ type OverlayPrompt struct {
 	OnListMacros     func() []string
 	OnRunMacro       func(name string, onProgress func(res PromptResult)) PromptResult
 	OnBatchCSV       func(name, content, goal string, onProgress func(res PromptResult)) PromptResult
+	OnDevWatch       func() string
+	OnAPIRequest     func(method, url, headers, body string) string
 }
 
 // Platform abstracts every host-specific operation bxw relies on.
@@ -156,6 +163,13 @@ type Platform interface {
 	SetOverlayActiveTab(profileDir, tabLabel, tabURL string)
 	// SendProfileWindowToBack pushes the browser window behind the IDE without destroying it.
 	SendProfileWindowToBack(profileDir string) bool
+	// CaptureForeground returns an opaque handle to the window that currently has
+	// focus, for later restoration via RestoreForeground. Returns 0 if unknown.
+	CaptureForeground() uintptr
+	// RestoreForeground re-asserts the given window (from CaptureForeground) as the
+	// foreground window, so a background tab open never steals the user's focus.
+	// No-op for a zero handle or where unsupported.
+	RestoreForeground(handle uintptr)
 	// TileProfileAndOverlay snaps the browser to the left 72% and overlay to the right 28%.
 	TileProfileAndOverlay(profileDir string) bool
 	// SetOverlayAlwaysOnTop toggles HWND_TOPMOST on the overlay window.

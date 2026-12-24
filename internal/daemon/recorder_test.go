@@ -50,7 +50,7 @@ func TestX1RecordReplay(t *testing.T) {
 		_, _ = w.Write(formHTML)
 	}))
 	defer srv.Close()
-	if err := perms.Default().Grant(srv.URL, perms.CapFormSubmit, perms.ScopeOnce, 2*time.Minute); err != nil {
+	if err := perms.Default().Grant(srv.URL, perms.CapFormSubmit, perms.ScopeSession, 2*time.Minute); err != nil {
 		t.Fatalf("grant form_submit: %v", err)
 	}
 

@@ -1,0 +1,85 @@
+/* bxw design tokens — from docs/site/DESIGN_SKILL.md §2.2
+   Dark is the primary theme; light is derived from the same roles. */
+
+:root {
+  color-scheme: dark;
+
+  /* Canvas */
+  --bg: #0b0c0a;
+  --bg-raised: #121410;
+  --bg-inset: #171a14;
+
+  /* Ink */
+  --fg: #e8e6de;
+  --fg-muted: #9a9b90;
+  --fg-faint: #5e6057;
+
+  /* Structure */
+  --line: #262922;
+  --line-strong: #3a3e33;
+
+  /* The one signal accent */
+  --accent: #9ee04a;
+  --accent-dim: #5e8a2e;
+  --accent-ink: #0b0c0a;
+  /* Accent used as text on page canvas (same in dark; darkened in light for AA). */
+  --accent-text: #9ee04a;
+
+  /* Semantic — only inside terminal / diff / log content */
+  --add: #9ee04a;
+  --del: #e0574a;
+  --warn: #e0a94a;
+  --info: #6ab7e0;
+
+  /* Browser brand data markers — only as tiny squares next to a browser name */
+  --b-edge: #2f9be0;
+  --b-brave: #fb542b;
+  --b-chrome: #f4b400;
+  --b-chrome-ring: #4285f4;
+  --b-vivaldi: #ef3939;
+  --b-chromium: #7ea6e0;
+
+  /* Type */
+  --font-mono: "Berkeley Mono", "JetBrains Mono", "IBM Plex Mono", ui-monospace,
+    "SF Mono", Menlo, Consolas, monospace;
+  --font-sans: "Inter Tight", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  /* Layout */
+  --wrap: 1248px;
+  --content: 1200px;
+  --gutter: 24px;
+  --nav-h: 56px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur: 160ms;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+
+    --bg: #f4f2ea;
+    --bg-raised: #ebe8dd;
+    --bg-inset: #e2dfd3;
+
+    --fg: #191b15;
+    --fg-muted: #4c4f45;
+    --fg-faint: #7d8074;
+
+    --line: #d2cfc3;
+    --line-strong: #b2afa1;
+
+    /* Accent fills keep the same phosphor green + dark ink (AA for large/bold button text).
+       Accent text and semantic colors are darkened to stay AA on paper. */
+    --accent: #9ee04a;
+    --accent-dim: #5e8a2e;
+    --accent-ink: #0b0c0a;
+    --accent-text: #3a650f;
+
+    --add: #37640c;
+    --del: #b0321f;
+    --warn: #845600;
+    --info: #1a6488;
+  }
+}

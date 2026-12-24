@@ -134,6 +134,14 @@ const formInspectJS = `(() => {
 })()`
 
 func inspectFormInSess(ctx context.Context, sess *tabSession) (FormModel, error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		var ready string
+		if err := sess.eval(ctx, `document.readyState`, &ready); err == nil && (ready == "interactive" || ready == "complete") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	curURL, _ := sess.location(ctx)
 	var title string
 	_ = sess.eval(ctx, `document.title || ""`, &title)
@@ -221,6 +229,17 @@ func (d *Daemon) formFill(tabID string, data map[string]string, overwrite bool, 
 
 		for k, val := range data {
 			field, ok := matchFormField(model.Fields, k)
+			if !ok && refPattern.MatchString(k) {
+				if sel, selErr := sess.selector(ctx, k); selErr == nil {
+					field = FormField{
+						Ref:      k,
+						Label:    k,
+						Kind:     "ref",
+						Selector: sel,
+					}
+					ok = true
+				}
+			}
 			if !ok {
 				report.Results = append(report.Results, FillFieldResult{
 					Label:     k,

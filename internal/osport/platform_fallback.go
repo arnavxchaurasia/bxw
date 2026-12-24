@@ -144,6 +144,8 @@ func (stubPlatform) PromptWindowOverlay(req OverlayPrompt)                   {}
 func (stubPlatform) DismissOverlay(profileDir string)                        {}
 func (stubPlatform) SetOverlayActiveTab(profileDir, tabLabel, tabURL string) {}
 func (stubPlatform) SendProfileWindowToBack(profileDir string) bool          { return false }
+func (stubPlatform) CaptureForeground() uintptr                              { return 0 }
+func (stubPlatform) RestoreForeground(handle uintptr)                        {}
 func (stubPlatform) TileProfileAndOverlay(profileDir string) bool            { return false }
 func (stubPlatform) SetOverlayAlwaysOnTop(profileDir string, onTop bool)     {}
 func (stubPlatform) IsInteractiveDesktop() (string, bool)                    { return "", true }

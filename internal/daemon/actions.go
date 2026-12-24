@@ -144,54 +144,31 @@ func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.
 	}
 	d.highlightActiveTab(tabID, r.Title, r.URL)
 
-	// Check post-action node changes against stored baseline
+	// Check post-action node changes against stored baseline (bounded AX + DOM fallback, A1).
 	if base, err := LoadTabState(d.br.Name, tabID); err == nil && len(base.Nodes) > 0 {
-		tree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{})
+		nodes, refs, descs, err := captureAXSnapshotNodes(actx, sess, false)
 		if err == nil {
-			nodes, refs, descs := buildSnapshot(tree.Nodes)
-			if ft, fErr := cdp.Call(ctx, sess.conn, page.GetFrameTree, cdp.Empty{}); fErr == nil && ft.FrameTree != nil {
-				var childFrames []cdp.FrameID
-				var collectFrames func(ftNode *page.FrameTree)
-				collectFrames = func(ftNode *page.FrameTree) {
-					if ftNode == nil {
-						return
-					}
-					for _, ch := range ftNode.ChildFrames {
-						if ch != nil && ch.Frame != nil {
-							childFrames = append(childFrames, ch.Frame.ID)
-							collectFrames(ch)
-						}
-					}
-				}
-				collectFrames(ft.FrameTree)
-				for _, fid := range childFrames {
-					if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
-						fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
-						nodes = append(nodes, fn...)
-						for k, v := range fr {
-							refs[k] = v
-						}
-						for k, v := range fd {
-							descs[k] = v
-						}
-					}
-				}
-			}
-			sess.refs = refs
-			sess.refDescs = descs
-			if cur := sess.loaderID(actx); cur != "" {
-				sess.refLoader = cur
-			}
 			rawDiff, changedCount := DiffSnapshots(base.Nodes, nodes)
 			r.ChangedNodes = changedCount
-			r.RawDiff = rawDiff
+			if r.Navigated || changedCount >= 5 || len(sess.refs) == 0 {
+				sess.refs = refs
+				sess.refDescs = descs
+				if cur := sess.loaderID(actx); cur != "" {
+					sess.refLoader = cur
+				}
+			}
 			if rawDiff != "" && rawDiff != "unchanged\n" {
 				if uri, _, err := cache.Put([]byte(rawDiff), ".txt"); err == nil {
 					r.DiffBlob = uri
 				}
+				if len(rawDiff) > 1500 {
+					r.RawDiff = rawDiff[:1500] + "\n…[full diff in diff_blob]"
+				} else {
+					r.RawDiff = rawDiff
+				}
 			}
 			r.Delta = ClassifyDelta(base.Nodes, nodes, r.Navigated, r.URL, r.Title, r.Dialog)
-			_ = SaveTabState(d.br.Name, tabID, Snapshot{URL: r.URL, Title: r.Title, Nodes: nodes, Hash: ComputeHash(nodes)}, refs)
+			_ = SaveTabState(d.br.Name, tabID, Snapshot{URL: r.URL, Title: r.Title, Nodes: nodes, Hash: ComputeHash(nodes)}, sess.refs)
 		}
 	} else {
 		// Even without baseline nodes, classify navigation/dialog
@@ -231,39 +208,68 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	tree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{})
-	if err != nil {
-		return Snapshot{}, exit.New(exit.Upstream, "accessibility getFullAXTree: %v", err)
+	if err := sess.ensureAlive(ctx); err != nil {
+		return Snapshot{}, err
 	}
 
-	nodes, refs, descs := buildSnapshot(tree.Nodes)
-	if ft, fErr := cdp.Call(ctx, sess.conn, page.GetFrameTree, cdp.Empty{}); fErr == nil && ft.FrameTree != nil {
-		var childFrames []cdp.FrameID
-		var collectFrames func(ftNode *page.FrameTree)
-		collectFrames = func(ftNode *page.FrameTree) {
-			if ftNode == nil {
-				return
-			}
-			for _, ch := range ftNode.ChildFrames {
-				if ch != nil && ch.Frame != nil {
-					childFrames = append(childFrames, ch.Frame.ID)
-					collectFrames(ch)
+	// L3: Scoped --ref drill-down uses Accessibility.getPartialAXTree when the ref's
+	// BackendNodeID is known on the current page, avoiding a full-document AXTree fetch.
+	if scopeRef != "" {
+		if bid, ok := sess.refs[scopeRef]; ok && bid != 0 && sess.refLoader == sess.loaderID(ctx) {
+			noRel := false
+			if part, pErr := cdp.Call(ctx, sess.conn, accessibility.GetPartialAXTree, accessibility.GetPartialAXTreeParams{
+				BackendNodeID:  bid,
+				FetchRelatives: &noRel,
+			}); pErr == nil && len(part.Nodes) > 0 {
+				present := make(map[accessibility.NodeID]bool, len(part.Nodes))
+				for _, pn := range part.Nodes {
+					present[pn.NodeID] = true
+				}
+				for _, pn := range part.Nodes {
+					if pn.ParentID != "" && !present[pn.ParentID] {
+						pn.ParentID = ""
+						break
+					}
+				}
+				pNodes, pRefs, pDescs := buildSnapshotOffset(part.Nodes, len(sess.refs))
+				if len(pNodes) > 0 {
+					oldRootRef := pNodes[0].Ref
+					if oldRootRef != scopeRef {
+						pNodes[0].Ref = scopeRef
+						if d0, ok := pDescs[oldRootRef]; ok {
+							delete(pDescs, oldRootRef)
+							pDescs[scopeRef] = d0
+						}
+						delete(pRefs, oldRootRef)
+						pRefs[scopeRef] = bid
+					}
+					for k, v := range pRefs {
+						sess.refs[k] = v
+					}
+					for k, v := range pDescs {
+						sess.refDescs[k] = v
+					}
+					url, title := sess.location(ctx)
+					if budget > 0 {
+						pre := len(pNodes)
+						var elided map[string]int
+						pNodes, elided = BudgetSnapshot(pNodes, budget)
+						snap := Snapshot{URL: url, Title: title, Nodes: pNodes, Hash: ComputeHash(pNodes), Elided: elided}
+						if len(pNodes) < pre {
+							snap.TotalNodes = pre
+							snap.Truncated = true
+						}
+						return snap, nil
+					}
+					return Snapshot{URL: url, Title: title, Nodes: pNodes, Hash: ComputeHash(pNodes)}, nil
 				}
 			}
 		}
-		collectFrames(ft.FrameTree)
-		for _, fid := range childFrames {
-			if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
-				fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
-				nodes = append(nodes, fn...)
-				for k, v := range fr {
-					refs[k] = v
-				}
-				for k, v := range fd {
-					descs[k] = v
-				}
-			}
-		}
+	}
+
+	nodes, refs, descs, err := captureAXSnapshotNodes(ctx, sess, true)
+	if err != nil {
+		return Snapshot{}, err
 	}
 	sess.refs = refs
 	sess.refDescs = descs
@@ -288,14 +294,24 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 
 	var memoized map[string]MemoizedRegion
 	var newRegionHashes map[string]string
-	// Only memoize on full snapshot or when not returning an unchanged/diff string
+	// Compute region hashes when unscoped; only elide/memoize output when !full (F22).
 	if scopeRef == "" && findQuery == "" {
-		filteredNodes, memoized, newRegionHashes = MemoizeRegions(filteredNodes, prevRegionHashes)
+		memNodes, memMap, hashes := MemoizeRegions(filteredNodes, prevRegionHashes)
+		newRegionHashes = hashes
+		if !full {
+			filteredNodes = memNodes
+			memoized = memMap
+		}
 	}
 
 	var elided map[string]int
+	preBudgetCount := len(filteredNodes)
+	truncated := false
 	if budget > 0 {
 		filteredNodes, elided = BudgetSnapshot(filteredNodes, budget)
+		if len(filteredNodes) < preBudgetCount {
+			truncated = true
+		}
 	}
 
 	snap := Snapshot{
@@ -305,6 +321,10 @@ func (d *Daemon) snapshot(tabID string, full bool, scopeRef, findQuery string, b
 		Hash:     currHash,
 		Elided:   elided,
 		Memoized: memoized,
+	}
+	if truncated {
+		snap.TotalNodes = preBudgetCount
+		snap.Truncated = true
 	}
 
 	// Diff snapshots against stored baseline on disk (Pillar B)
@@ -513,27 +533,46 @@ func (d *Daemon) scheduleClearWorkingVisual(sess *tabSession) {
 	})
 }
 
-func isSavedApplicantResume(path string) bool {
-	p, err := applicant.Load()
-	if err != nil || p == nil {
-		return false
-	}
+func isSavedApplicantDoc(path string) bool {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false
 	}
-	match := func(cand string) bool {
+	// Pre-allow files stored under <DataRoot>/docs or <DataRoot>/applicant_docs.
+	for _, sub := range []string{"docs", "applicant_docs"} {
+		if dir, err := filepath.Abs(filepath.Join(osport.Current().DataRoot(), sub)); err == nil {
+			if strings.HasPrefix(strings.ToLower(abs), strings.ToLower(dir)+string(os.PathSeparator)) {
+				return true
+			}
+		}
+	}
+	p, err := applicant.Load()
+	if err != nil || p == nil {
+		return false
+	}
+	matchOrSibling := func(cand string) bool {
 		if cand == "" {
 			return false
 		}
 		cabs, err := filepath.Abs(cand)
-		return err == nil && strings.EqualFold(abs, cabs)
+		if err != nil {
+			return false
+		}
+		if strings.EqualFold(abs, cabs) {
+			return true
+		}
+		// Allow supporting docs (cover letters, transcripts) in the same folder as a registered resume.
+		parent := strings.ToLower(filepath.Dir(cabs))
+		if parent != "" && strings.EqualFold(strings.ToLower(filepath.Dir(abs)), parent) {
+			return true
+		}
+		return false
 	}
-	if match(p.Links.ResumePath) {
+	if matchOrSibling(p.Links.ResumePath) {
 		return true
 	}
 	for _, rp := range p.RolePitches {
-		if match(rp.ResumePath) {
+		if matchOrSibling(rp.ResumePath) {
 			return true
 		}
 	}
@@ -580,9 +619,149 @@ func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	tree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{})
+	if err := sess.ensureAlive(ctx); err != nil {
+		return QueryResult{}, err
+	}
+
+	if params.Near == "" && (params.Role != "" || params.Name != "" || params.Text != "") {
+		if fastRes, ok := fastDOMQuery(ctx, sess, params); ok {
+			return fastRes, nil
+		}
+	}
+
+	nodes, refs, descs, err := captureAXSnapshotNodes(ctx, sess, false)
 	if err != nil {
-		return QueryResult{}, exit.New(exit.Upstream, "accessibility getFullAXTree: %v", err)
+		return QueryResult{}, err
+	}
+	sess.refs = refs
+	sess.refDescs = descs
+	sess.refLoader = sess.loaderID(ctx)
+
+	url, title := sess.location(ctx)
+	res := RankNodes(nodes, params)
+	res.URL = url
+	res.Title = title
+	return res, nil
+}
+
+// fastDOMQuery resolves scoped role/name/text queries directly via Runtime.evaluate
+// without building a full AXTree (L3), preserving existing sess.refs when on the same page.
+func fastDOMQuery(ctx context.Context, sess *tabSession, params QueryParams) (QueryResult, bool) {
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	roleQ, _ := json.Marshal(strings.ToLower(strings.TrimSpace(params.Role)))
+	nameQ, _ := json.Marshal(strings.ToLower(strings.TrimSpace(params.Name)))
+	textQ, _ := json.Marshal(strings.ToLower(strings.TrimSpace(params.Text)))
+	js := fmt.Sprintf(`(() => {
+		const wantRole = %s, wantName = %s, wantText = %s, limit = %d;
+		const els = document.querySelectorAll('a[href], button, input, select, textarea, h1, h2, h3, [role]');
+		const out = [];
+		const matched = [];
+		for (const el of els) {
+			if (el.closest('[data-bxw-chrome="1"]')) continue;
+			const tag = el.tagName.toLowerCase();
+			let role = (el.getAttribute('role') || '').toLowerCase();
+			if (!role) {
+				if (tag === 'a') role = 'link';
+				else if (tag === 'button') role = 'button';
+				else if (tag === 'select') role = 'combobox';
+				else if (tag === 'textarea') role = 'textbox';
+				else if (tag === 'h1' || tag === 'h2' || tag === 'h3') role = 'heading';
+				else if (tag === 'input') {
+					const t = (el.type || 'text').toLowerCase();
+					if (t === 'checkbox') role = 'checkbox';
+					else if (t === 'radio') role = 'radio';
+					else if (t === 'submit' || t === 'button') role = 'button';
+					else role = 'textbox';
+				}
+			}
+			if (wantRole && role !== wantRole) continue;
+			const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.name || '').replace(/\s+/g, ' ').trim();
+			const lowName = name.toLowerCase();
+			if (wantName && !lowName.includes(wantName)) continue;
+			if (wantText && !lowName.includes(wantText)) continue;
+			matched.push(el);
+			out.push({role, name: name.slice(0, 80)});
+			if (out.length >= limit) break;
+		}
+		window.__bxwQMatches = matched;
+		return out;
+	})()`, string(roleQ), string(nameQ), string(textQ), limit)
+
+	type matchItem struct {
+		Role string `json:"role"`
+		Name string `json:"name"`
+	}
+	var items []matchItem
+	if err := sess.eval(ctx, js, &items); err != nil || len(items) == 0 {
+		return QueryResult{}, false
+	}
+
+	curLoader := sess.loaderID(ctx)
+	offset := 0
+	if sess.refLoader == curLoader && len(sess.refs) > 0 {
+		offset = len(sess.refs)
+	} else {
+		sess.refs = make(map[string]cdp.BackendNodeID)
+		sess.refDescs = make(map[string]RefDescriptor)
+		sess.refLoader = curLoader
+	}
+
+	matches := make([]QueryItem, 0, len(items))
+	retByVal := false
+	for i, it := range items {
+		ref := fmt.Sprintf("e%d", offset+i+1)
+		id := fmt.Sprintf("%s|%s||%d", it.Role, it.Name, i)
+		sess.refDescs[ref] = RefDescriptor{Role: it.Role, Name: it.Name, Identity: id}
+		if evalRes, eErr := cdp.Call(ctx, sess.conn, runtime.Evaluate, runtime.EvaluateParams{
+			Expression:    fmt.Sprintf(`window.__bxwQMatches && window.__bxwQMatches[%d]`, i),
+			ReturnByValue: &retByVal,
+		}); eErr == nil && evalRes.Result != nil && evalRes.Result.ObjectID != "" {
+			if desc, dErr := cdp.Call(ctx, sess.conn, dom.DescribeNode, dom.DescribeNodeParams{ObjectID: evalRes.Result.ObjectID}); dErr == nil && desc.Node != nil && desc.Node.BackendNodeID != 0 {
+				sess.refs[ref] = desc.Node.BackendNodeID
+			}
+		}
+		matches = append(matches, QueryItem{
+			Ref:     ref,
+			Role:    it.Role,
+			Name:    it.Name,
+			Context: fmt.Sprintf("%s %s %q", ref, it.Role, it.Name),
+			Score:   100,
+		})
+	}
+	_ = sess.eval(ctx, `delete window.__bxwQMatches; true`, nil)
+	url, title := sess.location(ctx)
+	return QueryResult{
+		URL:   url,
+		Title: title,
+		Items: matches,
+		Total: len(matches),
+	}, true
+}
+
+// captureAXSnapshotNodes builds the full AX tree (including child iframes) and falls
+// back to a lightweight DOM-query snapshot if GetFullAXTree times out on heavy SPAs (#3).
+// When extractHrefs is true, it also populates SnapNode.Href on link nodes (#5).
+func captureAXSnapshotNodes(ctx context.Context, sess *tabSession, extractHrefs bool) ([]SnapNode, map[string]cdp.BackendNodeID, map[string]RefDescriptor, error) {
+	axCtx := ctx
+	var axCancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem > 2500*time.Millisecond {
+			axCtx, axCancel = context.WithTimeout(ctx, 2500*time.Millisecond)
+		}
+	}
+	tree, err := cdp.Call(axCtx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{})
+	if axCancel != nil {
+		axCancel()
+	}
+	if err != nil {
+		if nodes, refs, descs, fbErr := domFallbackSnapshot(ctx, sess); fbErr == nil && len(nodes) > 0 {
+			return nodes, refs, descs, nil
+		}
+		return nil, nil, nil, exit.New(exit.Upstream, "accessibility getFullAXTree: %v", err)
 	}
 
 	nodes, refs, descs := buildSnapshot(tree.Nodes)
@@ -603,7 +782,7 @@ func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) 
 		collectFrames(ft.FrameTree)
 		for _, fid := range childFrames {
 			if fTree, err := cdp.Call(ctx, sess.conn, accessibility.GetFullAXTree, accessibility.GetFullAXTreeParams{FrameID: fid}); err == nil && len(fTree.Nodes) > 0 {
-				fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(refs))
+				fn, fr, fd := buildSnapshotOffset(fTree.Nodes, len(nodes))
 				nodes = append(nodes, fn...)
 				for k, v := range fr {
 					refs[k] = v
@@ -614,15 +793,100 @@ func (d *Daemon) query(tabID string, params QueryParams, timeout time.Duration) 
 			}
 		}
 	}
-	sess.refs = refs
-	sess.refDescs = descs
-	sess.refLoader = sess.loaderID(ctx)
 
-	url, title := sess.location(ctx)
-	res := RankNodes(nodes, params)
-	res.URL = url
-	res.Title = title
-	return res, nil
+	if extractHrefs {
+		const linkHrefJS = `(() => {
+			const out = [];
+			for (const a of document.querySelectorAll('a[href]')) {
+				const href = a.getAttribute('href') || '';
+				if (!href || href.startsWith('javascript:')) continue;
+				const name = (a.getAttribute('aria-label') || a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+				if (name) out.push({name, href: href.slice(0, 200)});
+				if (out.length >= 250) break;
+			}
+			return out;
+		})()`
+		var linkPairs []struct {
+			Name string `json:"name"`
+			Href string `json:"href"`
+		}
+		if err := sess.eval(ctx, linkHrefJS, &linkPairs); err == nil && len(linkPairs) > 0 {
+			byName := make(map[string]string, len(linkPairs))
+			for _, lp := range linkPairs {
+				if _, exists := byName[lp.Name]; !exists {
+					byName[lp.Name] = lp.Href
+				}
+			}
+			for i := range nodes {
+				if nodes[i].Role == "link" && nodes[i].Name != "" {
+					if href, ok := byName[nodes[i].Name]; ok {
+						nodes[i].Href = href
+					}
+				}
+			}
+		}
+	}
+	return nodes, refs, descs, nil
+}
+
+func domFallbackSnapshot(ctx context.Context, sess *tabSession) ([]SnapNode, map[string]cdp.BackendNodeID, map[string]RefDescriptor, error) {
+	const domJS = `(() => {
+		const els = document.querySelectorAll('a[href], button, input, select, textarea, h1, h2, h3, [role]');
+		const out = [];
+		let idx = 0;
+		for (const el of els) {
+			if (el.closest('[data-bxw-chrome="1"]')) continue;
+			const tag = el.tagName.toLowerCase();
+			let role = el.getAttribute('role') || '';
+			if (!role) {
+				if (tag === 'a') role = 'link';
+				else if (tag === 'button') role = 'button';
+				else if (tag === 'select') role = 'combobox';
+				else if (tag === 'textarea') role = 'textbox';
+				else if (tag === 'h1' || tag === 'h2' || tag === 'h3') role = 'heading';
+				else if (tag === 'input') {
+					const t = (el.type || 'text').toLowerCase();
+					if (t === 'checkbox') role = 'checkbox';
+					else if (t === 'radio') role = 'radio';
+					else if (t === 'submit' || t === 'button') role = 'button';
+					else role = 'textbox';
+				}
+			}
+			const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+			const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '';
+			out.push({role, name, href, idx});
+			idx++;
+			if (out.length >= 200) break;
+		}
+		return out;
+	})()`
+
+	type domItem struct {
+		Role string `json:"role"`
+		Name string `json:"name"`
+		Href string `json:"href"`
+		Idx  int    `json:"idx"`
+	}
+	var items []domItem
+	if err := sess.eval(ctx, domJS, &items); err != nil {
+		return nil, nil, nil, err
+	}
+	nodes := make([]SnapNode, 0, len(items))
+	refs := make(map[string]cdp.BackendNodeID, len(items))
+	descs := make(map[string]RefDescriptor, len(items))
+	for i, it := range items {
+		ref := fmt.Sprintf("e%d", i+1)
+		nodes = append(nodes, SnapNode{
+			Ref:      ref,
+			Depth:    0,
+			Role:     it.Role,
+			Name:     it.Name,
+			Href:     it.Href,
+			Identity: fmt.Sprintf("%s|%s||%d", it.Role, it.Name, i),
+		})
+		descs[ref] = RefDescriptor{Role: it.Role, Name: it.Name, Identity: nodes[len(nodes)-1].Identity}
+	}
+	return nodes, refs, descs, nil
 }
 
 // waitActionable verifies an element is attached, visible, stable, and enabled (Playwright-style actionability).
@@ -800,6 +1064,15 @@ func moveMouse(ctx context.Context, sess *tabSession, el string, timeout time.Du
 		return 0, 0, err
 	}
 
+	if sess.d != nil && config.IsCursorOverlayEnabled() {
+		sess.d.mu.Lock()
+		hl := sess.d.headless
+		sess.d.mu.Unlock()
+		if !hl {
+			SetTabCursor(ctx, sess.conn, x, y, "act")
+		}
+	}
+
 	_, err = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
 		Type: input.DispatchMouseEventTypeMouseMoved,
 		X:    x,
@@ -865,6 +1138,14 @@ func (d *Daemon) drag(tabID, from, to string, timeout time.Duration) (ActResult,
 		tx, ty, err := center(ctx, sess, to, timeout)
 		if err != nil {
 			return err
+		}
+		if config.IsCursorOverlayEnabled() {
+			d.mu.Lock()
+			hl := d.headless
+			d.mu.Unlock()
+			if !hl {
+				SetTabCursor(ctx, sess.conn, fx, fy, "drag")
+			}
 		}
 
 		// 1. Move to source
@@ -932,10 +1213,10 @@ func (d *Daemon) upload(tabID, el string, paths []string, timeout time.Duration)
 		if err := safety.ValidateUploadPath(p); err != nil {
 			return ActResult{}, err
 		}
-		if !isSavedApplicantResume(p) && !isTempUploadPath(p) {
+		if !isSavedApplicantDoc(p) && !isTempUploadPath(p) {
 			if tab, err := d.findTab(tabID); err == nil {
-				if !d.waitForInteractiveApproval(context.Background(), tab.URL, "Blocked file upload", fmt.Sprintf("Blocked %s upload (%s) on %s", perms.CapFormSubmit, filepath.Base(p), perms.NormalizeOrigin(tab.URL)), perms.CapFormSubmit) {
-					return ActResult{}, exit.New(exit.Permission, "upload of non-resume file %q requires %s permission on %s", filepath.Base(p), perms.CapFormSubmit, perms.NormalizeOrigin(tab.URL))
+				if !d.waitForInteractiveApproval(context.Background(), tab.URL, "Blocked file upload", fmt.Sprintf("Blocked %s upload (%s) on %s", perms.CapUpload, filepath.Base(p), perms.NormalizeOrigin(tab.URL)), perms.CapUpload) {
+					return ActResult{}, exit.New(exit.Permission, "upload of file %q requires %s permission on %s", filepath.Base(p), perms.CapUpload, perms.NormalizeOrigin(tab.URL))
 				}
 			}
 		}
@@ -952,6 +1233,22 @@ func (d *Daemon) upload(tabID, el string, paths []string, timeout time.Duration)
 				Files:         paths,
 				BackendNodeID: backend,
 			})
+			if err == nil {
+				return nil
+			}
+			// #6b: If target is a custom upload button wrapping/adjacent to a hidden <input type="file">,
+			// resolve the descendant or sibling file input automatically.
+			if resolved, rErr := cdp.Call(ctx, sess.conn, dom.ResolveNode, dom.ResolveNodeParams{BackendNodeID: backend}); rErr == nil && resolved.Object != nil && resolved.Object.ObjectID != "" {
+				if nid, fErr := resolveNearbyFileInputNodeID(ctx, sess, resolved.Object.ObjectID); fErr == nil && nid != 0 {
+					_, err2 := cdp.Call(ctx, sess.conn, dom.SetFileInputFiles, dom.SetFileInputFilesParams{
+						Files:  paths,
+						NodeID: nid,
+					})
+					if err2 == nil {
+						return nil
+					}
+				}
+			}
 			return err
 		}
 
@@ -980,8 +1277,48 @@ func (d *Daemon) upload(tabID, el string, paths []string, timeout time.Duration)
 			Files:  paths,
 			NodeID: reqNode.NodeID,
 		})
+		if err != nil {
+			if nid, fErr := resolveNearbyFileInputNodeID(ctx, sess, evalRes.Result.ObjectID); fErr == nil && nid != 0 {
+				_, err2 := cdp.Call(ctx, sess.conn, dom.SetFileInputFiles, dom.SetFileInputFilesParams{
+					Files:  paths,
+					NodeID: nid,
+				})
+				if err2 == nil {
+					return nil
+				}
+			}
+		}
 		return err
 	})
+}
+
+func resolveNearbyFileInputNodeID(ctx context.Context, sess *tabSession, objID runtime.RemoteObjectID) (cdp.NodeID, error) {
+	retByVal := false
+	callRes, err := cdp.Call(ctx, sess.conn, runtime.CallFunctionOn, runtime.CallFunctionOnParams{
+		ObjectID: objID,
+		FunctionDeclaration: `function() {
+			if (this.matches && this.matches('input[type="file"]')) return this;
+			let inp = this.querySelector && this.querySelector('input[type="file"]');
+			if (inp) return inp;
+			if (this.parentElement) {
+				inp = this.parentElement.querySelector('input[type="file"]');
+				if (inp) return inp;
+			}
+			return null;
+		}`,
+		ReturnByValue: &retByVal,
+	})
+	if err != nil || callRes.Result == nil || callRes.Result.ObjectID == "" {
+		return 0, fmt.Errorf("no nearby file input found")
+	}
+	_, _ = cdp.Call(ctx, sess.conn, dom.GetDocument, dom.GetDocumentParams{})
+	reqNode, err := cdp.Call(ctx, sess.conn, dom.RequestNode, dom.RequestNodeParams{
+		ObjectID: callRes.Result.ObjectID,
+	})
+	if err != nil || reqNode.NodeID == 0 {
+		return 0, fmt.Errorf("requestNode failed")
+	}
+	return reqNode.NodeID, nil
 }
 
 func (d *Daemon) promptPermissionBlocked(curURL, title, subtitle, capReq string) {
@@ -1001,6 +1338,18 @@ func (d *Daemon) promptPermissionBlocked(curURL, title, subtitle, capReq string)
 }
 
 func (d *Daemon) waitForInteractiveApproval(ctx context.Context, curURL, title, subtitle, capReq string) bool {
+	prof, sig := perms.ObserveSite(curURL)
+	mode := d.currentMode()
+	switch perms.Resolve(mode, perms.NormalizeOrigin(curURL), capReq, sig) {
+	case perms.DecisionDeny:
+		_ = history.Log(d.br.Name, prof.Origin, "", curURL, fmt.Sprintf("denied %s in mode=%s", capReq, mode), "audit")
+		return false
+	case perms.DecisionAllow:
+		perms.RecordSiteGrant(curURL, capReq)
+		_ = history.Log(d.br.Name, prof.Origin, "", curURL, fmt.Sprintf("auto-granted %s in mode=%s", capReq, mode), "audit")
+		return true
+	}
+
 	if allowed, _ := perms.Default().Check(curURL, capReq); allowed {
 		return true
 	}
@@ -1601,6 +1950,15 @@ func (d *Daemon) key(tabID, keys string, timeout time.Duration) (ActResult, erro
 
 // Screenshot captures the page visible viewport as PNG bytes.
 func (d *Daemon) screenshot(tabID string, timeout time.Duration) ([]byte, error) {
+	return d.screenshotOpts(tabID, timeout, true)
+}
+
+// screenshotOpts captures a tab. When intrusive is false (e.g. the background
+// preview poll), it NEVER activates, un-minimizes, or focuses the browser window
+// — it only grabs whatever surface is already composited, so a hidden browser is
+// left hidden and the user's focus is never stolen. Intrusive captures (the
+// explicit `bxw screenshot` command) may raise the window to force a frame.
+func (d *Daemon) screenshotOpts(tabID string, timeout time.Duration, intrusive bool) ([]byte, error) {
 	sess, err := d.tabSession(tabID)
 	if err != nil {
 		return nil, err
@@ -1611,11 +1969,15 @@ func (d *Daemon) screenshot(tabID string, timeout time.Duration) ([]byte, error)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	if err := sess.ensureAlive(ctx); err != nil {
+		return nil, err
+	}
+
 	d.mu.Lock()
 	headless := d.headless
 	profileDir := d.profileDir
 	d.mu.Unlock()
-	if !headless {
+	if !headless && intrusive {
 		if bconn, berr := d.browserConn(ctx); berr == nil {
 			_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: target.ID(tabID)})
 			if win, werr := cdp.Call(ctx, bconn, browser.GetWindowForTarget, browser.GetWindowForTargetParams{TargetID: target.ID(tabID)}); werr == nil && win.Bounds != nil && win.Bounds.WindowState == browser.WindowStateMinimized {
@@ -1644,9 +2006,11 @@ func (d *Daemon) screenshot(tabID string, timeout time.Duration) ([]byte, error)
 	buf, err := cdp.Call(tryCtx, sess.conn, page.CaptureScreenshot, params)
 	tryCancel()
 
-	if err != nil && !headless && ctx.Err() == nil {
+	if err != nil && !headless && intrusive && ctx.Err() == nil {
 		// Windows DWM/Viz compositor can suspend frames when Chrome is minimized
-		// or occluded; restore/focus the window via Win32 and retry once.
+		// or occluded; restore/focus the window via Win32 and retry once. Only on
+		// intrusive (user-initiated) captures — a background preview must never
+		// yank the window to the foreground to grab a frame.
 		if profileDir != "" {
 			osport.Current().FocusProfileWindow(profileDir)
 		}
@@ -1680,6 +2044,10 @@ func (d *Daemon) read(tabID, ref string, max int, timeout time.Duration) (string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
+	if err := sess.ensureAlive(ctx); err != nil {
+		return "", err
+	}
 
 	var js string
 	if ref == "" {
@@ -1718,6 +2086,114 @@ func (d *Daemon) read(tabID, ref string, max int, timeout time.Duration) (string
 	}
 
 	return text, nil
+}
+
+// DigestLink represents a primary link in a compact page digest.
+type DigestLink struct {
+	Text string `json:"text"`
+	Href string `json:"href"`
+}
+
+// PageDigest is a compact, token-efficient summary of a page.
+type PageDigest struct {
+	Title      string       `json:"title"`
+	URL        string       `json:"url"`
+	Headings   []string     `json:"headings,omitempty"`
+	Links      []DigestLink `json:"links,omitempty"`
+	Summary    string       `json:"summary"`
+	TotalChars int          `json:"total_chars,omitempty"`
+	Truncated  bool         `json:"truncated,omitempty"`
+}
+
+// readDigest extracts a structured digest (title, final URL, headings, primary links, and
+// the first ~maxTokens*4 chars of main content) rather than dumping the entire DOM text.
+func (d *Daemon) readDigest(tabID string, maxTokens int, timeout time.Duration) (PageDigest, error) {
+	sess, err := d.tabSession(tabID)
+	if err != nil {
+		return PageDigest{}, err
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	if err := sess.errIfDialog(); err != nil {
+		return PageDigest{}, err
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := sess.ensureAlive(ctx); err != nil {
+		return PageDigest{}, err
+	}
+
+	if maxTokens <= 0 {
+		maxTokens = 350
+	}
+	maxChars := maxTokens * 4
+
+	const digestJS = `(() => {
+		const root = document.querySelector('main, article, [role="main"]') || document.body || document.documentElement;
+		const headings = [];
+		const seenH = new Set();
+		for (const h of document.querySelectorAll('h1, h2')) {
+			const t = (h.innerText || '').replace(/\s+/g, ' ').trim();
+			if (t && !seenH.has(t)) {
+				seenH.add(t);
+				headings.push(t.slice(0, 140));
+				if (headings.length >= 8) break;
+			}
+		}
+		const links = [];
+		const seenL = new Set();
+		for (const a of (root ? root.querySelectorAll('a[href]') : [])) {
+			const href = a.href || '';
+			if (!href || href.startsWith('javascript:')) continue;
+			const t = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+			if (!t || seenL.has(href)) continue;
+			seenL.add(href);
+			links.push({text: t.slice(0, 80), href: href.slice(0, 240)});
+			if (links.length >= 10) break;
+		}
+		let txt = root ? (root.innerText || '') : '';
+		txt = txt.replace(/\n{3,}/g, '\n\n').trim();
+		return {
+			title: document.title || '',
+			url: location.href || '',
+			headings,
+			links,
+			text: txt
+		};
+	})()`
+
+	var raw struct {
+		Title    string       `json:"title"`
+		URL      string       `json:"url"`
+		Headings []string     `json:"headings"`
+		Links    []DigestLink `json:"links"`
+		Text     string       `json:"text"`
+	}
+	if err := sess.eval(ctx, digestJS, &raw); err != nil {
+		return PageDigest{}, err
+	}
+
+	runes := []rune(raw.Text)
+	summary := raw.Text
+	truncated := false
+	if len(runes) > maxChars {
+		summary = strings.TrimSpace(string(runes[:maxChars]))
+		truncated = true
+	}
+	return PageDigest{
+		Title:      raw.Title,
+		URL:        raw.URL,
+		Headings:   raw.Headings,
+		Links:      raw.Links,
+		Summary:    summary,
+		TotalChars: len(runes),
+		Truncated:  truncated,
+	}, nil
 }
 
 // ExtractResult holds structured rows extracted by `bxw extract`.

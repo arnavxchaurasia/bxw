@@ -17,6 +17,7 @@ type SnapNode struct {
 	Role     string   `json:"role"`
 	Name     string   `json:"name,omitempty"`
 	Value    string   `json:"value,omitempty"`
+	Href     string   `json:"href,omitempty"`
 	Props    []string `json:"props,omitempty"`
 	Identity string   `json:"identity,omitempty"`
 }
@@ -62,6 +63,8 @@ type Snapshot struct {
 	PageReplaced      bool                      `json:"page_replaced,omitempty"`
 	Elided            map[string]int            `json:"elided,omitempty"`
 	Memoized          map[string]MemoizedRegion `json:"memoized,omitempty"`
+	TotalNodes        int                       `json:"total_nodes,omitempty"`
+	Truncated         bool                      `json:"truncated,omitempty"`
 	InjectionWarnings []string                  `json:"injection_warnings,omitempty"`
 }
 
@@ -135,6 +138,9 @@ func (b *snapBuilder) walk(n *accessibility.Node, depth int, parentName, labeled
 	}
 
 	keep := !n.Ignored && !skipRoles[role] && role != ""
+	if strings.HasPrefix(name, "● bxw:") || strings.HasPrefix(name, "● [bxw]") {
+		return
+	}
 	if role == "StaticText" && (!hasWord(name) || name == parentName) {
 		keep = false
 	}
@@ -291,6 +297,9 @@ func (s Snapshot) Text() string {
 		if n.Value != "" && n.Value != n.Name {
 			fmt.Fprintf(&b, " value=%q", n.Value)
 		}
+		if n.Href != "" {
+			fmt.Fprintf(&b, " [href=%s]", n.Href)
+		}
 		for _, p := range n.Props {
 			fmt.Fprintf(&b, " [%s]", p)
 		}
@@ -302,6 +311,9 @@ func (s Snapshot) Text() string {
 				fmt.Fprintf(&b, "[+ %d more — snapshot --ref %s]\n", count, n.Ref)
 			}
 		}
+	}
+	if s.Truncated && s.TotalNodes > len(s.Nodes) {
+		fmt.Fprintf(&b, "truncated: %d of %d nodes (use --full / --ref to drill in)\n", s.TotalNodes-len(s.Nodes), s.TotalNodes)
 	}
 	return b.String()
 }

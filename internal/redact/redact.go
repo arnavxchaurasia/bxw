@@ -21,8 +21,14 @@ var (
 	// Google API key (AIza...)
 	reGoogleAPIKey = regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35,40}\b`)
 
-	// OpenAI / Anthropic / Stripe / npm / HuggingFace tokens
-	reProviderAPIKey = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{20,}|rk_live_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,})\b`)
+	// OpenAI / Anthropic / Stripe (sk_live_/sk_test_) / npm / HuggingFace tokens
+	reProviderAPIKey = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,})\b`)
+
+	// PII patterns: Email, SSN, Phone, Credit Card (Luhn-checked)
+	reEmail      = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	reSSN        = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	rePhone      = regexp.MustCompile(`(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b`)
+	reCreditCard = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
 
 	// Bearer token in headers or text
 	reBearer = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9\-_=]{16,})\b`)
@@ -60,14 +66,40 @@ func ShannonEntropy(s string) float64 {
 	return entropy
 }
 
+func luhnValid(s string) bool {
+	var sum int
+	alt := false
+	digits := 0
+	for i := len(s) - 1; i >= 0; i-- {
+		c := s[i]
+		if c < '0' || c > '9' {
+			continue
+		}
+		d := int(c - '0')
+		if alt {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		alt = !alt
+		digits++
+	}
+	return digits >= 13 && digits <= 19 && sum%10 == 0
+}
+
 // isHighEntropyCandidate checks whether a standalone token has high randomness/entropy.
 // Tokens of length >= 32 with entropy >= 4.5 bits/char are classified as high-entropy secrets.
 func isHighEntropyCandidate(s string) bool {
 	if len(s) < 32 || len(s) > 256 {
 		return false
 	}
-	// Avoid false-positives on paths, URLs, or hyphenated words
-	if strings.Contains(s, "/") || strings.Contains(s, "\\") || strings.Contains(s, " ") || strings.Contains(s, "=") {
+	// Avoid false-positives on paths, URLs, or spaced prose, while allowing base64/AWS secret chars.
+	if strings.Contains(s, " ") || strings.Contains(s, "\\") || strings.HasPrefix(s, "/") || strings.Contains(s, "://") {
+		return false
+	}
+	if strings.Count(s, "/") > 2 && strings.Contains(s, ".") {
 		return false
 	}
 	return ShannonEntropy(s) >= 4.5
@@ -99,6 +131,17 @@ func Redact(text string) string {
 
 	// 5. Named sensitive parameters
 	text = reParamSecret.ReplaceAllString(text, "${1}="+maskReplacement)
+
+	// 5b. PII patterns (SSN, Luhn-checked PAN, email, phone)
+	text = reSSN.ReplaceAllString(text, maskReplacement)
+	text = reCreditCard.ReplaceAllStringFunc(text, func(m string) string {
+		if luhnValid(m) {
+			return maskReplacement
+		}
+		return m
+	})
+	text = reEmail.ReplaceAllString(text, maskReplacement)
+	text = rePhone.ReplaceAllString(text, maskReplacement)
 
 	// 6. High-entropy standalone word pass
 	words := strings.Fields(text)

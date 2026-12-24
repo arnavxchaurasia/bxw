@@ -288,6 +288,8 @@ func (linuxPlatform) PromptWindowOverlay(req OverlayPrompt) {
 func (linuxPlatform) DismissOverlay(profileDir string)                        {}
 func (linuxPlatform) SetOverlayActiveTab(profileDir, tabLabel, tabURL string) {}
 func (linuxPlatform) SendProfileWindowToBack(profileDir string) bool          { return false }
+func (linuxPlatform) CaptureForeground() uintptr                              { return 0 }
+func (linuxPlatform) RestoreForeground(handle uintptr)                        {}
 func (linuxPlatform) TileProfileAndOverlay(profileDir string) bool            { return false }
 func (linuxPlatform) SetOverlayAlwaysOnTop(profileDir string, onTop bool)     {}
 

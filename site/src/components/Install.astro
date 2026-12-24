@@ -1,0 +1,71 @@
+---
+import Term from './Term.astro';
+import { INSTALL_TABS, DOCTOR_LINES, LINKS } from '../data/site';
+---
+
+<section class="section" id="install" aria-labelledby="install-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 09</span><span aria-hidden="true">/</span><span>install</span></p>
+      <h2 class="sec-title" id="install-title">Three ways in. One command to check.</h2>
+      <p class="sec-note">Windows 10 &amp; 11 · x64 and ARM64. The prebuilt binary needs no runtime at all.</p>
+    </div>
+
+    <div>
+      <div class="tabs" data-tabs>
+        <div class="tablist" role="tablist" aria-label="Install options">
+          {
+            INSTALL_TABS.map((t, i) => (
+              <button
+                type="button"
+                class="tab"
+                role="tab"
+                id={`install-tab-${t.slug}`}
+                aria-controls={`install-panel-${t.slug}`}
+                aria-selected={i === 0 ? 'true' : 'false'}
+                tabindex={i === 0 ? 0 : -1}
+                data-tab
+              >{t.label}</button>
+            ))
+          }
+        </div>
+        {
+          INSTALL_TABS.map((t, i) => (
+            <div
+              class="tabpanel"
+              role="tabpanel"
+              id={`install-panel-${t.slug}`}
+              aria-labelledby={`install-tab-${t.slug}`}
+              tabindex="0"
+              hidden={i !== 0}
+            >
+              <Term
+                id={`install-term-${t.id}`}
+                title={t.title}
+                prompt="none"
+                lines={t.lines}
+                copy={t.id === 'binary' ? false : true}
+                label={`Copy the ${t.label} install commands`}
+              />
+            </div>
+          ))
+        }
+      </div>
+
+      <p class="install-note">
+        Every option ends the same way: <code>bxw</code> on your <code>PATH</code>. Archives live on the
+        <a class="link" href={LINKS.releases} rel="noopener">GitHub Releases</a> page; the npm package ships the same binary through optional platform packages.
+      </p>
+
+      <div class="install-verify">
+        <p class="cap-eyebrow">Then verify — <code>bxw doctor</code></p>
+        <p>
+          One command inspects detected browsers, every profile directory, running instances, the
+          permission file, WebView2 and daemon status. If something is off it says which check failed and
+          how to fix it.
+        </p>
+        <Term id="doctor-term" title="powershell · did it work?" lines={DOCTOR_LINES} caret label="Copy the bxw doctor command" />
+      </div>
+    </div>
+  </div>
+</section>

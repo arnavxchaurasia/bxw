@@ -100,8 +100,12 @@ func (p winPlatform) ResolveExe(def BrowserDef) (string, bool) {
 	}
 	if exeName != "" {
 		if exe, ok := appPathsLookup(exeName); ok {
-			if _, err := os.Stat(exe); err == nil {
-				return exe, true
+			// F24: Prevent Chromium def from matching Google Chrome's shared App Paths\chrome.exe.
+			isChromeForChromium := def.Name == "chromium" && strings.Contains(strings.ToLower(exe), `\google\chrome\`)
+			if !isChromeForChromium {
+				if _, err := os.Stat(exe); err == nil {
+					return exe, true
+				}
 			}
 		}
 	}
@@ -114,20 +118,21 @@ func (p winPlatform) ResolveExe(def BrowserDef) (string, bool) {
 	return "", false
 }
 
-// appPathsLookup reads HKLM App Paths for an executable's canonical path.
+// appPathsLookup reads HKCU then HKLM App Paths for an executable's canonical path.
 func appPathsLookup(exeName string) (string, bool) {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\`+exeName,
-		registry.QUERY_VALUE)
-	if err != nil {
-		return "", false
+	sub := `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\` + exeName
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		k, err := registry.OpenKey(root, sub, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		v, _, gerr := k.GetStringValue("")
+		_ = k.Close()
+		if gerr == nil && v != "" {
+			return v, true
+		}
 	}
-	defer k.Close()
-	v, _, err := k.GetStringValue("")
-	if err != nil || v == "" {
-		return "", false
-	}
-	return v, true
+	return "", false
 }
 
 func (p winPlatform) LocalStatePath(dataDir string) string {
@@ -369,15 +374,35 @@ func (winPlatform) KillByProfileDir(profileDir string) (int, error) {
 }
 
 // processCommandLine reads another process's command line out of its PEB.
-// Offsets are the stable 64-bit Windows layout: PEB.ProcessParameters at 0x20,
-// RTL_USER_PROCESS_PARAMETERS.CommandLine (a UNICODE_STRING: Length u16 at 0x70,
-// Buffer pointer at 0x78). Returns "" on any failure (access denied, exited).
+// Supports both 64-bit native processes and 32-bit WOW64 processes.
 func processCommandLine(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
 	if err != nil {
 		return ""
 	}
 	defer windows.CloseHandle(h)
+
+	var wow64 bool
+	if err := windows.IsWow64Process(h, &wow64); err == nil && wow64 {
+		var peb32 uintptr
+		var retLen uint32
+		if err := windows.NtQueryInformationProcess(h, windows.ProcessWow64Information,
+			unsafe.Pointer(&peb32), uint32(unsafe.Sizeof(peb32)), &retLen); err == nil && peb32 != 0 {
+			var procParams32 uint32
+			if readRemote(h, peb32+0x10, unsafe.Pointer(&procParams32), unsafe.Sizeof(procParams32)) && procParams32 != 0 {
+				var clLen uint16
+				var clBuf32 uint32
+				if readRemote(h, uintptr(procParams32)+0x40, unsafe.Pointer(&clLen), unsafe.Sizeof(clLen)) && clLen > 0 &&
+					readRemote(h, uintptr(procParams32)+0x44, unsafe.Pointer(&clBuf32), unsafe.Sizeof(clBuf32)) && clBuf32 != 0 {
+					buf := make([]uint16, clLen/2)
+					if readRemote(h, uintptr(clBuf32), unsafe.Pointer(&buf[0]), uintptr(clLen)) {
+						return windows.UTF16ToString(buf)
+					}
+				}
+			}
+		}
+		return ""
+	}
 
 	var pbi windows.PROCESS_BASIC_INFORMATION
 	var retLen uint32

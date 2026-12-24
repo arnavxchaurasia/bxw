@@ -15,6 +15,7 @@ import (
 type Config struct {
 	DefaultBrowser string `json:"default_browser"`
 	Follow         bool   `json:"follow"`
+	DevMode        bool   `json:"dev_mode"`
 	PortMin        int    `json:"port_min"`
 	PortMax        int    `json:"port_max"`
 	CacheMaxMB     int    `json:"cache_max_mb"`
@@ -25,7 +26,7 @@ type Config struct {
 // Default returns a Config with production defaults.
 func Default() Config {
 	return Config{
-		DefaultBrowser: "edge",
+		DefaultBrowser: "chrome",
 		Follow:         false,
 		PortMin:        50000,
 		PortMax:        65000,
@@ -71,6 +72,10 @@ func Load() Config {
 			if b, err := strconv.ParseBool(val); err == nil {
 				cfg.Follow = b
 			}
+		case currentSection == "" && key == "dev_mode":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.DevMode = b
+			}
 		case currentSection == "" && key == "port_min":
 			if n, err := strconv.Atoi(val); err == nil && n > 0 {
 				cfg.PortMin = n
@@ -100,7 +105,7 @@ func Load() Config {
 	return cfg
 }
 
-// Save writes the configuration to disk in TOML format.
+// Save writes the configuration to disk in INI/key-value format.
 func (c Config) Save() error {
 	p := osport.Current()
 	target := p.ConfigFile()
@@ -111,6 +116,7 @@ func (c Config) Save() error {
 	content := fmt.Sprintf(`# bxw configuration
 default_browser = %q
 follow = %t
+dev_mode = %t
 port_min = %d
 port_max = %d
 
@@ -120,7 +126,7 @@ cache_days = %d
 
 [retention]
 history_days = %d
-`, c.DefaultBrowser, c.Follow, c.PortMin, c.PortMax, c.CacheMaxMB, c.CacheDays, c.HistoryDays)
+`, c.DefaultBrowser, c.Follow, c.DevMode, c.PortMin, c.PortMax, c.CacheMaxMB, c.CacheDays, c.HistoryDays)
 
 	return os.WriteFile(target, []byte(content), 0o644)
 }
@@ -135,4 +141,28 @@ func IsFollowEnabled() bool {
 		return true
 	}
 	return Load().Follow
+}
+
+// IsDevMode reports whether dev mode is enabled via BXW_DEV_MODE=1 or dev_mode=true.
+func IsDevMode() bool {
+	if v := os.Getenv("BXW_DEV_MODE"); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	return Load().DevMode
+}
+
+// SetDevMode persists dev_mode in the bxw config file.
+func SetDevMode(on bool) error {
+	cfg := Load()
+	cfg.DevMode = on
+	return cfg.Save()
+}
+
+// IsCursorOverlayEnabled reports whether the live agent cursor overlay is active.
+// Enabled by default unless BXW_NO_CURSOR=1 is set.
+func IsCursorOverlayEnabled() bool {
+	if v := os.Getenv("BXW_NO_CURSOR"); v == "1" || strings.EqualFold(v, "true") {
+		return false
+	}
+	return true
 }

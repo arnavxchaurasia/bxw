@@ -1,0 +1,44 @@
+---
+import Base from '../layouts/Base.astro';
+import Nav from '../components/Nav.astro';
+import Hero from '../components/Hero.astro';
+import Why from '../components/Why.astro';
+import Stats from '../components/Stats.astro';
+import Capabilities from '../components/Capabilities.astro';
+import Modes from '../components/Modes.astro';
+import Efficiency from '../components/Efficiency.astro';
+import Mcp from '../components/Mcp.astro';
+import Cli from '../components/Cli.astro';
+import Safety from '../components/Safety.astro';
+import Architecture from '../components/Architecture.astro';
+import Install from '../components/Install.astro';
+import Contribute from '../components/Contribute.astro';
+import Footer from '../components/Footer.astro';
+
+const title = 'bxw — let your agent use the browser you already have open';
+const description =
+  'bxw is a single-binary Go CLI and MCP server that lets AI coding agents drive a real, logged-in Chromium browser on Windows by profile, over CDP, with token-efficient accessibility snapshots. 28 MCP tools, 10–50× fewer tokens, zero telemetry.';
+const canonical = new URL('/', Astro.site ?? Astro.url);
+---
+
+<Base title={title} description={description} canonical={canonical}>
+  <Nav />
+  <main id="main">
+    <Hero />
+    <Why />
+    <Stats />
+    <Capabilities />
+    <Modes />
+    <Efficiency />
+    <Mcp />
+    <Cli />
+    <Safety />
+    <Architecture />
+    <Install />
+    <Contribute />
+  </main>
+  <Footer />
+  <script>
+    import '../scripts/site.js';
+  </script>
+</Base>

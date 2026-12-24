@@ -1,0 +1,58 @@
+---
+import Term from './Term.astro';
+import { SAFETY, PERMS_LINES, LINKS } from '../data/site';
+---
+
+<section class="section" id="safety" aria-labelledby="safety-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 07</span><span aria-hidden="true">/</span><span>safe by design</span></p>
+      <h2 class="sec-title" id="safety-title">An agent with a real browser is a liability if you get this wrong.</h2>
+      <p class="sec-note">Five guarantees, enforced in code. One of them is a line bxw will not cross.</p>
+    </div>
+
+    <div>
+      <ul class="safety">
+        {
+          SAFETY.map((s) => (
+            <li class:list={['safe-row', s.permanent && 'safe-row--permanent']}>
+              <span class="safe-id" aria-hidden="true">{s.id}</span>
+              <div class="safe-body">
+                <h3>
+                  {s.title}
+                  {s.permanent && <span class="safe-flag">permanent design line</span>}
+                </h3>
+                <p>{s.body}</p>
+                {s.caps && (
+                  <ul class="safe-caps" aria-label="Permission-gated capabilities">
+                    {s.caps.map((c) => <li class="chip chip--cap">{c}</li>)}
+                  </ul>
+                )}
+              </div>
+            </li>
+          ))
+        }
+      </ul>
+
+      <div class="safety-extra">
+        <Term
+          id="perms-term"
+          title="powershell · per-origin permissions"
+          lines={PERMS_LINES}
+          label="Copy the permissions commands"
+        />
+        <div class="prose">
+          <p>
+            Permissions live per origin in <code>permissions.json</code>. Soft capabilities — new-site
+            navigation, downloads, unredacted reads — can be trusted for every site with
+            <code> bxw perms trust-all</code>; hard guardrails (form submit, purchase, delete, credentials,
+            eval, raw CDP) still prompt. Everything else is spelled out in the loopback threat model.
+          </p>
+          <p>
+            <a class="link" href={LINKS.security} rel="noopener">Read SECURITY.md ↗</a>
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

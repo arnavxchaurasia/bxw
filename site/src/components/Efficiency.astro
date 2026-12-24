@@ -1,0 +1,72 @@
+---
+import Term from './Term.astro';
+import { EFFICIENCY, LEDGER } from '../data/site';
+---
+
+<section class="section section--cols" id="tokens" aria-labelledby="tokens-title">
+  <div class="wrap">
+    <div class="col-rules" aria-hidden="true">
+      {Array.from({ length: 12 }).map(() => <i></i>)}
+    </div>
+    <div class="section-grid">
+      <div class="sec-head">
+        <p class="sec-label"><span class="n">§ 04</span><span aria-hidden="true">/</span><span>token efficiency</span></p>
+        <h2 class="sec-title" id="tokens-title">Pay for the delta, not the page.</h2>
+        <p class="sec-note">The headline differentiator: 10–50× fewer tokens on iterative turns. Three mechanisms do the work.</p>
+      </div>
+
+      <div>
+        <div class="eff-intro">
+          <p>
+            An agent’s second look at a page is almost always the same page. bxw is built around that
+            fact: <strong>one baseline capture, then deltas, budgets and disk-addressed artifacts</strong> —
+            so the context window holds the change, not the whole DOM.
+          </p>
+        </div>
+
+        <div class="eff-layout">
+          <div class="eff-items">
+            {
+              EFFICIENCY.map((e) => (
+                <div class="eff-item" id={`eff-${e.id}`}>
+                  <div class="eff-head">
+                    <span class="eff-idx" aria-hidden="true">{e.idx}</span>
+                    <h3>{e.title}</h3>
+                  </div>
+                  <p>{e.prose}</p>
+                  <Term
+                    id={`eff-term-${e.id}`}
+                    title={e.termTitle}
+                    lines={e.lines}
+                    caret={e.id === 'diff'}
+                    label={`Copy commands from the ${e.title.toLowerCase()} transcript`}
+                  />
+                </div>
+              ))
+            }
+          </div>
+
+          <div class="eff-rail" role="group" aria-label="Cost per turn">
+            <p class="ledger-cap">Cost per turn — the accounting</p>
+            <dl class="ledger">
+              {
+                LEDGER.map((row, i) => (
+                  <div class:list={['ledger-row', i === 2 ? 'is-diff' : 'is-base']}>
+                    <dt>{row.what}</dt>
+                    <dd>{row.cost}</dd>
+                  </div>
+                ))
+              }
+            </dl>
+            <p class="ledger-legend">
+              <span><b class="lg-add" aria-hidden="true">+</b>added node</span>
+              <span><b class="lg-chg" aria-hidden="true">~</b>changed</span>
+              <span><b class="lg-del" aria-hidden="true">-</b>removed</span>
+              <span><b aria-hidden="true"> </b>unchanged regions memoized</span>
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

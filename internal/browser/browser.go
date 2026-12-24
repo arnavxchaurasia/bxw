@@ -5,10 +5,12 @@ package browser
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,17 +53,38 @@ func Installed() []Browser {
 	return out
 }
 
-// Detect returns the first installed browser that has remote debugging on
-// (its DevToolsActivePort exists), or the first installed browser if none.
+// Detect returns the first installed browser that has remote debugging actively
+// responding on /json/version, or the first installed browser if none.
 func Detect() (Browser, bool) {
 	bs := Installed()
 	if len(bs) == 0 {
 		return Browser{}, false
 	}
+	client := &http.Client{Timeout: 400 * time.Millisecond}
 	for _, b := range bs {
-		portFile := filepath.Join(b.DataDir, "DevToolsActivePort")
-		if _, err := os.Stat(portFile); err == nil {
-			return b, true
+		for _, pf := range []string{
+			filepath.Join(b.DataDir, "DevToolsActivePort"),
+			filepath.Join(b.AgentDataDir(), "DevToolsActivePort"),
+		} {
+			data, err := os.ReadFile(pf)
+			if err != nil {
+				continue
+			}
+			f := strings.Fields(string(data))
+			if len(f) == 0 {
+				continue
+			}
+			port, perr := strconv.Atoi(f[0])
+			if perr != nil || port < 1 || port > 65535 {
+				continue
+			}
+			resp, gerr := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
+			if gerr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return b, true
+				}
+			}
 		}
 	}
 	return bs[0], true
@@ -75,13 +98,28 @@ func (b Browser) AgentDataDir() string {
 	return d
 }
 
+// probeWSAlive checks whether the DevTools /json/version endpoint for wsURL responds.
+func probeWSAlive(wsURL string) bool {
+	u, err := url.Parse(wsURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 400 * time.Millisecond}
+	resp, err := client.Get("http://" + u.Host + "/json/version")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 // WSURL reads DevToolsActivePort from either everyday DataDir or AgentDataDir,
-// returning the browser's WebSocket URL.
+// returning the browser's WebSocket URL after verifying the port is alive (F11).
 func (b Browser) WSURL() (string, error) {
 	// 1. Try everyday browser's DevToolsActivePort
 	portFile := filepath.Join(b.DataDir, "DevToolsActivePort")
 	if data, err := os.ReadFile(portFile); err == nil {
-		if ws, err := parsePort(data); err == nil {
+		if ws, err := parsePort(data); err == nil && probeWSAlive(ws) {
 			return ws, nil
 		}
 	}
@@ -89,7 +127,7 @@ func (b Browser) WSURL() (string, error) {
 	// 2. Try agent browser instance's DevToolsActivePort
 	agentPortFile := filepath.Join(b.AgentDataDir(), "DevToolsActivePort")
 	if data, err := os.ReadFile(agentPortFile); err == nil {
-		if ws, err := parsePort(data); err == nil {
+		if ws, err := parsePort(data); err == nil && probeWSAlive(ws) {
 			return ws, nil
 		}
 	}
@@ -139,7 +177,11 @@ func parsePort(data []byte) (string, error) {
 	if len(f) < 2 || !strings.HasPrefix(f[1], "/devtools/browser/") {
 		return "", exit.New(exit.Upstream, "DevToolsActivePort has unexpected contents")
 	}
-	return "ws://127.0.0.1:" + f[0] + f[1], nil
+	port, err := strconv.Atoi(f[0])
+	if err != nil || port < 1 || port > 65535 {
+		return "", exit.New(exit.Upstream, "DevToolsActivePort has invalid port %q", f[0])
+	}
+	return fmt.Sprintf("ws://127.0.0.1:%d%s", port, f[1]), nil
 }
 
 // Find returns the installed browser with the given canonical name.

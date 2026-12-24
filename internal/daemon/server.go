@@ -37,6 +37,9 @@ type Daemon struct {
 	br            browser.Browser
 	mu            sync.Mutex
 	launchMu      sync.Mutex
+	bconnMu       sync.Mutex
+	sharedBConn   *TabConn
+	sharedBConnWS string
 	cdpPort       int
 	agentPID      int
 	headless      bool
@@ -50,7 +53,32 @@ type Daemon struct {
 	sessions    map[string]*tabSession
 	profileOf   map[cdp.BrowserContextID]string
 	activeTabID string
+	mode        perms.Mode
+	warmMu      sync.Mutex
+	warmTabs    []string
 	recorder    *recordSession
+}
+
+func (d *Daemon) currentMode() perms.Mode {
+	if d == nil {
+		return perms.DefaultMode()
+	}
+	d.mu.Lock()
+	m := d.mode
+	d.mu.Unlock()
+	if m == "" {
+		return perms.DefaultMode()
+	}
+	return m
+}
+
+func (d *Daemon) setMode(m perms.Mode) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.mode = m
+	d.mu.Unlock()
 }
 
 // Serve runs the daemon for browserName until stopped.
@@ -356,11 +384,20 @@ func (d *Daemon) dispatch(req Request) Response {
 	case "read":
 		tab, _ := req.Args["tab"].(string)
 		ref, _ := req.Args["ref"].(string)
+		digest, _ := req.Args["digest"].(bool)
 		var max int
 		if mVal, ok := req.Args["max"].(float64); ok {
 			max = int(mVal)
 		} else if mInt, ok := req.Args["max"].(int); ok {
 			max = mInt
+		}
+		if digest && ref == "" {
+			dig, err := d.readDigest(tab, max, timeout)
+			if err != nil {
+				return errorResponse(err)
+			}
+			out, _ := json.Marshal(dig)
+			return Response{Data: out}
 		}
 		text, err := d.read(tab, ref, max, timeout)
 		if err != nil {
@@ -436,6 +473,7 @@ func (d *Daemon) dispatch(req Request) Response {
 	case "snapshot":
 		tab, _ := req.Args["tab"].(string)
 		full, _ := req.Args["full"].(bool)
+		digest, _ := req.Args["digest"].(bool)
 		scopeRef, _ := req.Args["ref"].(string)
 		findQuery, _ := req.Args["find"].(string)
 		budget := 0
@@ -443,6 +481,9 @@ func (d *Daemon) dispatch(req Request) Response {
 			budget = int(b)
 		} else if b, ok := req.Args["budget"].(int); ok {
 			budget = b
+		}
+		if digest && budget == 0 && !full {
+			budget = 400
 		}
 		snap, err := d.snapshot(tab, full, scopeRef, findQuery, budget, timeout)
 		if err != nil {
@@ -638,6 +679,233 @@ func (d *Daemon) dispatch(req Request) Response {
 			return errorResponse(err)
 		}
 		out, _ := json.Marshal(report)
+		return Response{Data: out}
+
+	case "dev_report":
+		tab, _ := req.Args["tab"].(string)
+		rep, err := d.devReport(tab, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(rep)
+		return Response{Data: out}
+
+	case "dev_watch_poll":
+		tab, _ := req.Args["tab"].(string)
+		consoleLevel, _ := req.Args["console"].(string)
+		netMode, _ := req.Args["network"].(string)
+		checkLayout, _ := req.Args["layout"].(bool)
+		quiet, _ := req.Args["quiet"].(bool)
+		monitorName, _ := req.Args["monitor"].(string)
+		rep, err := d.devWatchPoll(tab, consoleLevel, strings.EqualFold(netMode, "all"), checkLayout, quiet, monitorName, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(rep)
+		return Response{Data: out}
+
+	case "api":
+		tab, _ := req.Args["tab"].(string)
+		method, _ := req.Args["method"].(string)
+		targetURL, _ := req.Args["url"].(string)
+		body, _ := req.Args["body"].(string)
+		saveAs, _ := req.Args["save"].(string)
+		rawMode, _ := req.Args["raw"].(bool)
+		inPage, hasInPage := req.Args["in_page"].(bool)
+		if !hasInPage && !rawMode {
+			inPage = true
+		}
+		qMap := parseHeaderInput(req.Args["query"])
+		hMap := parseHeaderInput(req.Args["headers"])
+		resp, err := d.apiRequest(tab, APIRequestParams{
+			Method:  method,
+			URL:     targetURL,
+			Headers: hMap,
+			Query:   qMap,
+			Body:    body,
+			InPage:  inPage,
+			Raw:     rawMode,
+			SaveAs:  saveAs,
+		}, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(resp)
+		return Response{Data: out}
+
+	case "api_replay":
+		tab, _ := req.Args["tab"].(string)
+		reqID, _ := req.Args["req_id"].(string)
+		overrideBody, _ := req.Args["body"].(string)
+		rawMode, _ := req.Args["raw"].(bool)
+		resp, err := d.apiReplay(tab, reqID, overrideBody, !rawMode, timeout)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(resp)
+		return Response{Data: out}
+
+	case "visit":
+		var urls []string
+		if rawList, ok := req.Args["urls"].([]any); ok {
+			for _, item := range rawList {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					urls = append(urls, strings.TrimSpace(s))
+				}
+			}
+		} else if rawStr, ok := req.Args["urls"].(string); ok && rawStr != "" {
+			for _, line := range strings.Split(rawStr, "\n") {
+				if s := strings.TrimSpace(line); s != "" && !strings.HasPrefix(s, "#") {
+					urls = append(urls, s)
+				}
+			}
+		}
+		maxConc := 0
+		if m, ok := req.Args["max"].(float64); ok {
+			maxConc = int(m)
+		} else if m, ok := req.Args["max"].(int); ok {
+			maxConc = m
+		}
+		budget := 0
+		if b, ok := req.Args["budget"].(float64); ok {
+			budget = int(b)
+		} else if b, ok := req.Args["budget"].(int); ok {
+			budget = b
+		}
+		doAction, _ := req.Args["do"].(string)
+		full, _ := req.Args["full"].(bool)
+		closeTabs, _ := req.Args["close"].(bool)
+		profileRef, _ := req.Args["profile"].(string)
+		perTabTimeout := timeout
+		if perTabTimeout <= 0 {
+			perTabTimeout = 20 * time.Second
+		}
+		res, err := d.visit(VisitParams{
+			URLs:    urls,
+			Max:     maxConc,
+			Action:  doAction,
+			Budget:  budget,
+			Full:    full,
+			Close:   closeTabs,
+			Timeout: perTabTimeout,
+			Profile: profileRef,
+		})
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(res)
+		return Response{Data: out}
+
+	case "batch":
+		rawTasks, _ := req.Args["tasks"].([]any)
+		var tasks []BatchTask
+		if len(rawTasks) > 0 {
+			if b, err := json.Marshal(rawTasks); err == nil {
+				_ = json.Unmarshal(b, &tasks)
+			}
+		} else if rawJSON, ok := req.Args["tasks"].(string); ok && strings.TrimSpace(rawJSON) != "" {
+			for _, line := range strings.Split(rawJSON, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				var t BatchTask
+				if json.Unmarshal([]byte(line), &t) == nil {
+					tasks = append(tasks, t)
+				}
+			}
+		}
+		maxConc := 0
+		if m, ok := req.Args["max"].(float64); ok {
+			maxConc = int(m)
+		} else if m, ok := req.Args["max"].(int); ok {
+			maxConc = m
+		}
+		perTaskTimeout := timeout
+		if perTaskTimeout <= 0 {
+			perTaskTimeout = 20 * time.Second
+		}
+		res, err := d.batch(BatchParams{
+			Tasks:   tasks,
+			Max:     maxConc,
+			Timeout: perTaskTimeout,
+		})
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(res)
+		return Response{Data: out}
+
+	case "research":
+		query, _ := req.Args["query"].(string)
+		readPages, _ := req.Args["read"].(bool)
+		maxRes := 0
+		if m, ok := req.Args["max_results"].(float64); ok {
+			maxRes = int(m)
+		} else if m, ok := req.Args["max_results"].(int); ok {
+			maxRes = m
+		}
+		res, err := d.research(ResearchParams{
+			Query:      query,
+			Read:       readPages,
+			MaxResults: maxRes,
+			Timeout:    timeout,
+		})
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(res)
+		return Response{Data: out}
+
+	case "set_mode":
+		rawMode, _ := req.Args["mode"].(string)
+		m, ok := perms.ParseMode(rawMode)
+		if !ok {
+			return errorResponse(exit.New(exit.Usage, "invalid mode %q (expected readonly, safe, auto, or yolo)", rawMode))
+		}
+		d.setMode(m)
+		_ = history.Log(d.br.Name, "", "", "", "operating mode set to "+string(m), "audit")
+		out, _ := json.Marshal(map[string]any{"mode": string(m)})
+		return Response{Data: out}
+
+	case "get_mode":
+		out, _ := json.Marshal(map[string]any{"mode": string(d.currentMode())})
+		return Response{Data: out}
+
+	case "warm":
+		count := 2
+		if n, ok := req.Args["count"].(float64); ok && n > 0 {
+			count = int(n)
+		} else if n, ok := req.Args["count"].(int); ok && n > 0 {
+			count = n
+		}
+		warmed := d.warmPool(count)
+		out, _ := json.Marshal(map[string]any{"warmed": warmed})
+		return Response{Data: out}
+
+	case "dev_sweep":
+		tab, _ := req.Args["tab"].(string)
+		baseURL, _ := req.Args["base_url"].(string)
+		mobile, _ := req.Args["mobile"].(bool)
+		var routes []string
+		if rawList, ok := req.Args["routes"].([]any); ok {
+			for _, item := range rawList {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					routes = append(routes, strings.TrimSpace(s))
+				}
+			}
+		} else if csvStr, ok := req.Args["routes"].(string); ok && csvStr != "" {
+			for _, part := range strings.Split(csvStr, ",") {
+				if s := strings.TrimSpace(part); s != "" {
+					routes = append(routes, s)
+				}
+			}
+		}
+		rep, err := d.devSweep(tab, baseURL, routes, mobile, 60*time.Second)
+		if err != nil {
+			return errorResponse(err)
+		}
+		out, _ := json.Marshal(rep)
 		return Response{Data: out}
 
 	case "eval":
@@ -1046,9 +1314,8 @@ func (d *Daemon) maybeRedact(req Request, resp Response) Response {
 			origin = "about:blank"
 		}
 
-		allowed, _ := perms.Default().Check(origin, perms.CapNoRedact)
-		if !allowed {
-			return errorResponse(exit.New(exit.User, "no-redact requires permission grant for origin %q: run bxw perms grant %s no_redact", origin, origin))
+		if perms.Resolve(d.currentMode(), origin, perms.CapNoRedact) != perms.DecisionAllow {
+			return errorResponse(exit.New(exit.Permission, "no-redact is a hard guardrail and cannot be disabled"))
 		}
 		return resp
 	}
@@ -1099,7 +1366,9 @@ func (d *Daemon) tabSession(tabID string) (*tabSession, error) {
 	}
 	d.mu.Unlock()
 
-	tc, err := dialTab(context.Background(), tab.WS)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	tc, err := dialTab(dialCtx, tab.WS)
+	dialCancel()
 	if err != nil {
 		return nil, err
 	}
@@ -1115,6 +1384,7 @@ func (d *Daemon) tabSession(tabID string) (*tabSession, error) {
 	_, _ = cdp.Call(ctx, tc, cdplog.Enable, cdp.Empty{})
 	_, _ = cdp.Call(ctx, tc, network.Enable, network.EnableParams{})
 
+	wctx, wcancel := context.WithCancel(context.Background())
 	sess := &tabSession{
 		id:           tab.ID,
 		wsURL:        tab.WS,
@@ -1125,9 +1395,10 @@ func (d *Daemon) tabSession(tabID string) (*tabSession, error) {
 		netBuf:       newRingBuffer(500),
 		inFlightReqs: make(map[network.RequestID]time.Time),
 		d:            d,
+		watchCancel:  wcancel,
 	}
-	sess.watchDialogs(context.Background())
-	sess.startDebugCapture(context.Background())
+	sess.watchDialogs(wctx)
+	sess.startDebugCapture(wctx)
 
 	d.mu.Lock()
 	d.sessions[tab.ID] = sess
@@ -1144,7 +1415,7 @@ func shortTabID(id string) string {
 }
 
 func allowLocalhostNav() bool {
-	return os.Getenv("BXW_ALLOW_LOCALHOST") == "1"
+	return os.Getenv("BXW_ALLOW_LOCALHOST") == "1" || config.IsDevMode()
 }
 
 func (d *Daemon) setActiveTabID(tabID string) {

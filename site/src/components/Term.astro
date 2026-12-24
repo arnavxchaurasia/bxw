@@ -1,0 +1,76 @@
+---
+import type { Line } from '../data/site';
+import { tint, escapeHtml } from '../lib/format';
+
+interface Props {
+  id: string;
+  lines: Line[];
+  title?: string;
+  brand?: string;
+  prompt?: 'ps' | 'none';
+  caret?: boolean;
+  copy?: boolean | { mode: 'cmds' | 'text'; from?: string };
+  accentTop?: boolean;
+  label?: string;
+  bodyLabel?: string;
+}
+
+const {
+  id,
+  lines,
+  title = '',
+  prompt = 'ps',
+  caret = false,
+  copy = true,
+  accentTop = false,
+  label,
+  bodyLabel,
+} = Astro.props;
+
+const copyCfg = copy === true ? { mode: 'cmds' as const, from: id } : copy === false ? null : copy;
+const outClass: Record<string, string> = {
+  out: '',
+  dim: 'o-dim',
+  ok: 'o-ok',
+  info: 'o-info',
+  warn: 'o-warn',
+  err: 'o-err',
+};
+
+// Built as one string so the <pre> contains no template whitespace.
+const bodyHtml =
+  lines
+    .map((l) => {
+      if (l.k === 'blank') return '<span class="ln" aria-hidden="true"> </span>';
+      if (l.k === 'cmd') {
+        const ps = prompt === 'ps' ? '<span class="ps">PS C:\\&gt;</span> ' : '';
+        return `<span class="ln">${ps}<span class="cmd cp">${escapeHtml(l.v)}</span></span>`;
+      }
+      if (l.k === 'cmt') return `<span class="ln"><span class="cmt">${escapeHtml(l.v)}</span></span>`;
+      if (l.k === 'raw') return `<span class="ln">${tint(l.v)}</span>`;
+      const cls = outClass[l.k];
+      return `<span class="ln${cls ? ' ' + cls : ''}">${escapeHtml(l.v)}</span>`;
+    })
+    .join('') + (caret ? '<span class="ln" aria-hidden="true"><span class="term-caret"></span></span>' : '');
+---
+
+<div class:list={['term', accentTop && 'term--top']}>
+  <div class="term-bar">
+    <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="term-title">
+      <b>bxw</b>{title && <><span class="sep">/</span>{title}</>}
+    </span>
+    {
+      copyCfg && (
+        <button
+          type="button"
+          class="copy-btn"
+          data-copy-from={copyCfg.from}
+          data-copy-mode={copyCfg.mode}
+          aria-label={label ?? `Copy ${copyCfg.mode === 'cmds' ? 'commands' : 'text'}${title ? ` from ${title}` : ''}`}
+        >copy</button>
+      )
+    }
+  </div>
+  <pre class="term-body" id={id} tabindex="0" aria-label={bodyLabel ?? (title ? `Terminal output: ${title}` : 'Terminal output')}><code set:html={bodyHtml}></code></pre>
+</div>

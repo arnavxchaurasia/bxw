@@ -1,0 +1,35 @@
+---
+// The signature visual: an AXTree diff snapshot revealed on scroll (§2.5, §2.6).
+import { DIFF_LINES } from '../data/site';
+import { escapeHtml } from '../lib/format';
+
+const lineClass: Record<string, string> = {
+  ctx: 'dl-ctx',
+  chg: 'dl-chg',
+  add: 'dl-add',
+  del: 'dl-del',
+  memo: 'dl-memo',
+};
+
+const bodyHtml = DIFF_LINES.map(
+  (l, i) => `<span class="dl ${lineClass[l.k]}" style="--i:${i}">${escapeHtml(l.v)}</span>`,
+).join('');
+---
+
+<div class="diff" data-diff>
+  <div class="diff-bar">
+    <span class="t"><b>bxw snapshot</b> F0DBC61D <span aria-hidden="true">·</span> after <b>click e7</b></span>
+    <span class="diff-counts tnum" role="img" aria-label="Delta: 1 added, 1 changed, 1 removed">
+      <span class="dc-add" aria-hidden="true">+<span data-count="1">1</span></span>
+      <span class="dc-chg" aria-hidden="true">~<span data-count="1">1</span></span>
+      <span class="dc-del" aria-hidden="true">-<span data-count="1">1</span></span>
+    </span>
+  </div>
+  <pre class="diff-body" aria-label="Diff snapshot: one heading unchanged, one button changed, one textbox added, one link removed, unchanged nav, header and footer memoized"><code set:html={bodyHtml}></code></pre>
+  <div class="diff-foot">
+    <span><b>14</b> nodes in the tree</span>
+    <span><b>5</b> delta lines</span>
+    <span><b>3</b> changed nodes</span>
+    <span>3 regions memoized</span>
+  </div>
+</div>

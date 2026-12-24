@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
+	jsonv2 "github.com/chromedp/cdproto/cdp/jsonv2"
 	"github.com/chromedp/cdproto/target"
 
 	"bxw/internal/browser"
@@ -58,12 +59,86 @@ func (d *Daemon) browserWS() (string, error) {
 	return ver.WebSocketDebuggerURL, nil
 }
 
-func (d *Daemon) browserConn(ctx context.Context) (*TabConn, error) {
+// BrowserConn is a handle to the daemon's long-lived, mutex-guarded browser-level
+// CDP connection. Target-level calls serialize cleanly over one socket with auto-healing.
+type BrowserConn struct {
+	d *Daemon
+}
+
+func (b *BrowserConn) Call(ctx context.Context, method string, params, result any) error {
+	b.d.bconnMu.Lock()
+	defer b.d.bconnMu.Unlock()
+
+	tc, err := b.d.ensureBrowserConnLocked(ctx)
+	if err != nil {
+		return err
+	}
+	err = tc.Call(ctx, method, params, result)
+	if err != nil {
+		tc.mu.Lock()
+		closed := tc.closeErr != nil
+		tc.mu.Unlock()
+		if closed || strings.Contains(err.Error(), "closed") {
+			_ = tc.Close()
+			b.d.sharedBConn = nil
+			b.d.sharedBConnWS = ""
+			if tc2, err2 := b.d.ensureBrowserConnLocked(ctx); err2 == nil {
+				return tc2.Call(ctx, method, params, result)
+			}
+		}
+	}
+	return err
+}
+
+// Close is a no-op because the underlying browser connection is shared and long-lived.
+func (b *BrowserConn) Close() error { return nil }
+
+// Subscribe implements cdp.Session on the shared browser connection.
+func (b *BrowserConn) Subscribe(method string) (<-chan jsonv2.Value, func()) {
+	b.d.bconnMu.Lock()
+	defer b.d.bconnMu.Unlock()
+	tc, err := b.d.ensureBrowserConnLocked(context.Background())
+	if err != nil {
+		ch := make(chan jsonv2.Value)
+		close(ch)
+		return ch, func() {}
+	}
+	return tc.Subscribe(method)
+}
+
+func (d *Daemon) ensureBrowserConnLocked(ctx context.Context) (*TabConn, error) {
 	wsURL, err := d.browserWS()
 	if err != nil {
 		return nil, err
 	}
-	return dialTab(ctx, wsURL)
+	if d.sharedBConn != nil && d.sharedBConnWS == wsURL {
+		d.sharedBConn.mu.Lock()
+		alive := d.sharedBConn.closeErr == nil
+		d.sharedBConn.mu.Unlock()
+		if alive {
+			return d.sharedBConn, nil
+		}
+		_ = d.sharedBConn.Close()
+		d.sharedBConn = nil
+		d.sharedBConnWS = ""
+	}
+	tc, err := dialTab(ctx, wsURL)
+	if err != nil {
+		return nil, err
+	}
+	d.sharedBConn = tc
+	d.sharedBConnWS = wsURL
+	return tc, nil
+}
+
+func (d *Daemon) browserConn(ctx context.Context) (*BrowserConn, error) {
+	d.bconnMu.Lock()
+	_, err := d.ensureBrowserConnLocked(ctx)
+	d.bconnMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &BrowserConn{d: d}, nil
 }
 
 func (d *Daemon) profileNames() map[string]string {
@@ -133,7 +208,7 @@ func (d *Daemon) launchInProfile(profileDir, rawURL string) error {
 	return err
 }
 
-func (d *Daemon) browserTargets(ctx context.Context, bconn *TabConn) ([]*target.Info, error) {
+func (d *Daemon) browserTargets(ctx context.Context, bconn cdp.Session) ([]*target.Info, error) {
 	res, err := cdp.Call(ctx, bconn, target.GetTargets, target.GetTargetsParams{})
 	if err != nil {
 		return nil, err
@@ -142,7 +217,7 @@ func (d *Daemon) browserTargets(ctx context.Context, bconn *TabConn) ([]*target.
 }
 
 // contextFor returns the BrowserContextID of profileDir, running a nonce probe if unknown.
-func (d *Daemon) contextFor(ctx context.Context, bconn *TabConn, dir string) (cdp.BrowserContextID, string, error) {
+func (d *Daemon) contextFor(ctx context.Context, bconn cdp.Session, dir string) (cdp.BrowserContextID, string, error) {
 	targets, err := d.browserTargets(ctx, bconn)
 	if err == nil {
 		d.mu.Lock()
@@ -238,21 +313,86 @@ func (d *Daemon) closeTarget(targetID string) error {
 	defer bconn.Close()
 
 	_, err = cdp.Call(ctx, bconn, target.CloseTarget, target.CloseTargetParams{TargetID: target.ID(targetID)})
+	d.mu.Lock()
+	if sess, ok := d.sessions[targetID]; ok {
+		delete(d.sessions, targetID)
+		d.mu.Unlock()
+		if sess != nil {
+			if sess.watchCancel != nil {
+				sess.watchCancel()
+			}
+			if sess.conn != nil {
+				_ = sess.conn.Close()
+			}
+		}
+	} else {
+		d.mu.Unlock()
+	}
 	return err
+}
+
+// warmPool pre-opens up to n (max 4) idle background about:blank tabs (L7).
+func (d *Daemon) warmPool(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > 4 {
+		n = 4
+	}
+	d.warmMu.Lock()
+	have := len(d.warmTabs)
+	d.warmMu.Unlock()
+
+	added := 0
+	for i := have; i < n; i++ {
+		tab, err := d.open("", "about:blank", 10*time.Second)
+		if err != nil {
+			break
+		}
+		d.warmMu.Lock()
+		d.warmTabs = append(d.warmTabs, tab.ID)
+		d.warmMu.Unlock()
+		added++
+	}
+	return added
+}
+
+func (d *Daemon) acquireWarmTab(rawURL string, timeout time.Duration) (Tab, bool) {
+	d.warmMu.Lock()
+	if len(d.warmTabs) == 0 {
+		d.warmMu.Unlock()
+		return Tab{}, false
+	}
+	tabID := d.warmTabs[0]
+	d.warmTabs = d.warmTabs[1:]
+	d.warmMu.Unlock()
+
+	act, err := d.gotoURL(tabID, rawURL, timeout)
+	if err != nil {
+		return Tab{}, false
+	}
+	return Tab{
+		ID:    tabID,
+		Type:  "page",
+		Title: act.Title,
+		URL:   act.URL,
+	}, true
 }
 
 func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, error) {
 	if err := browser.CheckURL(rawURL); err != nil {
 		return Tab{}, err
 	}
+	if profileRef == "" && rawURL != "about:blank" {
+		if tab, ok := d.acquireWarmTab(rawURL, timeout); ok {
+			return tab, nil
+		}
+	}
 
 	prof, err := d.resolveProfile(profileRef)
 	if err != nil {
 		return Tab{}, err
 	}
-
-	d.launchMu.Lock()
-	defer d.launchMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -263,8 +403,25 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 	}
 	defer bconn.Close()
 
+	d.mu.Lock()
+	hlOpen := d.headless
+	profDirOpen := d.profileDir
+	d.mu.Unlock()
+	followOpen := config.IsFollowEnabled()
+	// Remember the window the user is working in (e.g. the bxw composer or their
+	// editor) so a background tab open never steals their focus, even if Chrome
+	// raises itself on target creation.
+	var savedForeground uintptr
+	if !followOpen && !hlOpen {
+		savedForeground = osport.Current().CaptureForeground()
+	}
+
+	// Hold launchMu only for browser context probe + target creation / process launch
+	// so parallel callers (e.g. bxw visit) can load and inspect pages concurrently.
+	d.launchMu.Lock()
 	ctxID, probeID, err := d.contextFor(ctx, bconn, prof.Dir)
 	if err != nil {
+		d.launchMu.Unlock()
 		return Tab{}, err
 	}
 	if probeID != "" {
@@ -273,9 +430,19 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 		}()
 	}
 
-	// Try Target.createTarget directly
+	// Try Target.createTarget directly.
+	// Keep the tab and browser window in the background unless follow mode is enabled
+	// so opening tabs does not pop Chrome over the user's active screen (use Show button).
 	var newTargetID target.ID
 	createParams := target.CreateTargetParams{URL: rawURL}
+	if !followOpen {
+		focusFalse := false
+		createParams.Focus = &focusFalse
+		if !hlOpen {
+			bgTrue := true
+			createParams.Background = &bgTrue
+		}
+	}
 	if ctxID != "" {
 		createParams.BrowserContextID = ctxID
 	}
@@ -285,9 +452,11 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 	}
 
 	// Fallback to launchInProfile if createTarget did not return a target ID
+	unlocked := false
 	if newTargetID == "" {
 		beforeTargets, err := d.browserTargets(ctx, bconn)
 		if err != nil {
+			d.launchMu.Unlock()
 			return Tab{}, exit.New(exit.Upstream, "query targets before open: %v", err)
 		}
 
@@ -297,8 +466,12 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 		}
 
 		if err := d.launchInProfile(prof.Dir, rawURL); err != nil {
+			d.launchMu.Unlock()
 			return Tab{}, exit.New(exit.Upstream, "launch URL in profile %s: %v", prof.Dir, err)
 		}
+		// Release launchMu before polling so parallel opens don't stall behind a 20s wait (C3).
+		d.launchMu.Unlock()
+		unlocked = true
 
 		deadline := time.Now().Add(timeout)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
@@ -316,6 +489,9 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
+	}
+	if !unlocked {
+		d.launchMu.Unlock()
 	}
 
 	if newTargetID == "" {
@@ -343,9 +519,24 @@ func (d *Daemon) open(profileRef, rawURL string, timeout time.Duration) (Tab, er
 		ProfileDir: prof.Dir,
 	}
 
-	// Follow mode: bring newly opened tab to front
+	// Follow mode: bring newly opened tab to front; otherwise push window back behind active app.
 	if config.IsFollowEnabled() {
 		_, _ = cdp.Call(ctx, bconn, target.ActivateTarget, target.ActivateTargetParams{TargetID: newTargetID})
+	} else if !hlOpen {
+		targetDir := profDirOpen
+		if targetDir == "" {
+			if prof.Dir != "" && prof.Dir != "Default" {
+				targetDir = prof.Dir
+			} else {
+				targetDir = d.br.DataDir
+			}
+		}
+		if targetDir != "" {
+			osport.Current().SendProfileWindowToBack(targetDir)
+		}
+		// Re-assert whatever window the user was working in, so a background tab
+		// open never steals focus even if Chrome raised itself on creation.
+		osport.Current().RestoreForeground(savedForeground)
 	}
 	d.highlightActiveTab(tab.ID, tab.Title, tab.URL)
 

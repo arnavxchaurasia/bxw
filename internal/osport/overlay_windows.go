@@ -363,6 +363,41 @@ func (winPlatform) SendProfileWindowToBack(profileDir string) bool {
 	return true
 }
 
+// CaptureForeground returns the window that currently holds focus.
+func (winPlatform) CaptureForeground() uintptr {
+	fg, _, _ := procGetForegroundWindow.Call()
+	return fg
+}
+
+// RestoreForeground re-asserts handle as the foreground window. Used around a
+// background tab open so Chrome raising itself never steals the user's focus
+// (e.g. while they are typing in the bxw composer or their editor).
+func (winPlatform) RestoreForeground(handle uintptr) {
+	if handle == 0 {
+		return
+	}
+	cur, _, _ := procGetForegroundWindow.Call()
+	if cur == handle {
+		return
+	}
+	curTid, _, _ := procGetCurrentThreadId.Call()
+	targetTid, _, _ := procGetWindowThreadProcessId.Call(handle, 0)
+	var fgTid uintptr
+	if cur != 0 {
+		fgTid, _, _ = procGetWindowThreadProcessId.Call(cur, 0)
+	}
+	if fgTid != 0 && fgTid != curTid {
+		procAttachThreadInput.Call(curTid, fgTid, 1)
+		defer procAttachThreadInput.Call(curTid, fgTid, 0)
+	}
+	if targetTid != 0 && targetTid != curTid && targetTid != fgTid {
+		procAttachThreadInput.Call(curTid, targetTid, 1)
+		defer procAttachThreadInput.Call(curTid, targetTid, 0)
+	}
+	procSetForegroundWindow.Call(handle)
+	procBringWindowToTop.Call(handle)
+}
+
 // TileProfileAndOverlay snaps Chrome to the left 72% and bxw to the right 28%.
 func (winPlatform) TileProfileAndOverlay(profileDir string) bool {
 	var rc winRect
@@ -450,15 +485,7 @@ func (winPlatform) PromptWindowOverlay(req OverlayPrompt) {
 	key := strings.ToLower(req.ProfileDir)
 
 	overlayMu.Lock()
-	var existing *overlayState
-	if st, ok := overlays[key]; ok {
-		existing = st
-	} else {
-		for _, st := range overlays {
-			existing = st
-			break
-		}
-	}
+	existing := overlays[key]
 	if existing != nil {
 		existing.key = key
 		if req.ProfileDir != "" {
@@ -483,6 +510,9 @@ func (winPlatform) PromptWindowOverlay(req OverlayPrompt) {
 		}
 		if req.OnApproveOnce != nil {
 			existing.req.OnApproveOnce = req.OnApproveOnce
+		}
+		if req.OnApproveSession != nil {
+			existing.req.OnApproveSession = req.OnApproveSession
 		}
 		if req.OnApproveAlways != nil {
 			existing.req.OnApproveAlways = req.OnApproveAlways
@@ -513,6 +543,12 @@ func (winPlatform) PromptWindowOverlay(req OverlayPrompt) {
 		}
 		if req.OnBatchCSV != nil {
 			existing.req.OnBatchCSV = req.OnBatchCSV
+		}
+		if req.OnDevWatch != nil {
+			existing.req.OnDevWatch = req.OnDevWatch
+		}
+		if req.OnAPIRequest != nil {
+			existing.req.OnAPIRequest = req.OnAPIRequest
 		}
 		wv := existing.wv
 		hwnd := existing.hwnd
@@ -857,6 +893,12 @@ func handleUIMessage(st *overlayState, raw string) {
 		if st.req.OnApproveOnce != nil {
 			st.req.OnApproveOnce(origin, capName)
 		}
+	case "approveSession":
+		origin, _ := msg["origin"].(string)
+		capName, _ := msg["cap"].(string)
+		if st.req.OnApproveSession != nil {
+			st.req.OnApproveSession(origin, capName)
+		}
 	case "approveAlways":
 		origin, _ := msg["origin"].(string)
 		capName, _ := msg["cap"].(string)
@@ -868,6 +910,50 @@ func handleUIMessage(st *overlayState, raw string) {
 			go func() {
 				prof := st.req.OnGetProfile()
 				pushUIState(st.wv, hwnd, map[string]any{"profile": prof})
+			}()
+		}
+	case "setMode":
+		modeVal, _ := msg["mode"].(string)
+		if st.req.OnSetMode != nil {
+			go func() {
+				activeMode := st.req.OnSetMode(modeVal)
+				if activeMode != "" {
+					pushUIState(st.wv, hwnd, map[string]any{"mode": activeMode})
+				}
+			}()
+		}
+	case "getSiteBadge":
+		tabID, _ := msg["tabId"].(string)
+		if st.req.OnSiteBadge != nil {
+			go func() {
+				badge := st.req.OnSiteBadge(tabID)
+				pushUIState(st.wv, hwnd, map[string]any{"siteBadge": badge})
+			}()
+		}
+	case "devWatchPoll":
+		if st.req.OnDevWatch != nil {
+			go func() {
+				rawJSON := st.req.OnDevWatch()
+				if rawJSON == "" || st.wv == nil || hwnd == 0 {
+					return
+				}
+				js := "window.__bxwDevWatch && window.__bxwDevWatch(" + rawJSON + ");"
+				st.wv.Dispatch(func() { st.wv.Eval(js) })
+			}()
+		}
+	case "apiRequest":
+		if st.req.OnAPIRequest != nil {
+			method, _ := msg["method"].(string)
+			reqURL, _ := msg["url"].(string)
+			headers, _ := msg["headers"].(string)
+			body, _ := msg["body"].(string)
+			go func() {
+				rawJSON := st.req.OnAPIRequest(method, reqURL, headers, body)
+				if rawJSON == "" || st.wv == nil || hwnd == 0 {
+					return
+				}
+				js := "window.__bxwApiResult && window.__bxwApiResult(" + rawJSON + ");"
+				st.wv.Dispatch(func() { st.wv.Eval(js) })
 			}()
 		}
 	case "saveProfile":

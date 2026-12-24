@@ -2,6 +2,7 @@ package perms
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 // Capability constants mapping to risk tiers.
 const (
 	CapFormSubmit       = "form_submit"
+	CapUpload           = "upload"
+	CapApiWrite         = "api_write"
 	CapPurchase         = "purchase"
 	CapDelete           = "delete"
 	CapDownload         = "download"
@@ -38,6 +41,104 @@ const (
 	ScopeSession = "session"
 	ScopeAlways  = "always"
 )
+
+// Mode controls how gated capabilities are resolved.
+type Mode string
+
+const (
+	ModeReadOnly Mode = "readonly"
+	ModeSafe     Mode = "safe"
+	ModeAuto     Mode = "auto"
+	ModeYolo     Mode = "yolo"
+)
+
+// Decision returned by Resolve.
+type Decision string
+
+const (
+	DecisionAllow  Decision = "allow"
+	DecisionPrompt Decision = "prompt"
+	DecisionDeny   Decision = "deny"
+)
+
+// SiteRiskSignals provides observed origin signals to Resolve for risk-aware downgrades.
+type SiteRiskSignals struct {
+	SensitiveCategory bool
+	CrossOriginTarget bool
+	FirstVisit        bool
+	HTTPS             bool
+	LocalDev          bool
+}
+
+// ParseMode normalizes a mode string (supporting --dangerously-skip-permissions alias for yolo).
+func ParseMode(raw string) (Mode, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "readonly", "read-only":
+		return ModeReadOnly, true
+	case "safe", "default", "":
+		return ModeSafe, true
+	case "auto":
+		return ModeAuto, true
+	case "yolo", "dangerously-skip-permissions", "--dangerously-skip-permissions":
+		return ModeYolo, true
+	default:
+		return ModeSafe, false
+	}
+}
+
+// DefaultMode returns the initial operating mode from BXW_MODE, defaulting to ModeSafe.
+func DefaultMode() Mode {
+	if m, ok := ParseMode(os.Getenv("BXW_MODE")); ok {
+		return m
+	}
+	return ModeSafe
+}
+
+// IsAbsoluteHardGuardrail reports whether a capability is non-negotiable in EVERY mode
+// (including yolo): password/credential entry and disabling secret redaction.
+func IsAbsoluteHardGuardrail(capability string) bool {
+	switch strings.ToLower(capability) {
+	case CapEnterCredentials, CapNoRedact:
+		return true
+	default:
+		return false
+	}
+}
+
+// Resolve decides whether capability on origin is allowed, prompted, or denied under mode.
+func Resolve(mode Mode, origin, capability string, signals ...SiteRiskSignals) Decision {
+	if !IsGated(capability) {
+		return DecisionAllow
+	}
+	if IsAbsoluteHardGuardrail(capability) {
+		return DecisionDeny
+	}
+
+	var sig SiteRiskSignals
+	if len(signals) > 0 {
+		sig = signals[0]
+	}
+
+	switch mode {
+	case ModeReadOnly:
+		return DecisionDeny
+	case ModeYolo:
+		if sig.SensitiveCategory && (capability == CapPurchase || capability == CapDelete || capability == CapFormSubmit) {
+			return DecisionPrompt
+		}
+		return DecisionAllow
+	case ModeAuto:
+		if IsHardGuardrail(capability) {
+			return DecisionPrompt
+		}
+		if sig.SensitiveCategory || (sig.CrossOriginTarget && sig.FirstVisit) {
+			return DecisionPrompt
+		}
+		return DecisionAllow
+	default: // ModeSafe
+		return DecisionPrompt
+	}
+}
 
 // PermissionRecord defines a capability grant for an origin.
 type PermissionRecord struct {
@@ -85,7 +186,7 @@ func NormalizeOrigin(rawURL string) string {
 // IsGated reports whether a capability is gated by risk policies.
 func IsGated(capability string) bool {
 	switch strings.ToLower(capability) {
-	case CapFormSubmit, CapPurchase, CapDelete, CapDownload, CapEnterCredentials, CapCrossOriginNav, CapNoRedact, CapEval, CapRawCDP:
+	case CapFormSubmit, CapUpload, CapApiWrite, CapPurchase, CapDelete, CapDownload, CapEnterCredentials, CapCrossOriginNav, CapNoRedact, CapEval, CapRawCDP:
 		return true
 	default:
 		return false
@@ -96,7 +197,7 @@ func IsGated(capability string) bool {
 // confirmation, even in --auto mode (§4.1).
 func IsHardGuardrail(capability string) bool {
 	switch strings.ToLower(capability) {
-	case CapFormSubmit, CapPurchase, CapDelete, CapEnterCredentials, CapEval, CapRawCDP:
+	case CapFormSubmit, CapPurchase, CapDelete, CapEnterCredentials, CapNoRedact, CapEval, CapRawCDP:
 		return true
 	default:
 		return false
@@ -127,6 +228,9 @@ func SoftCapabilities() []string {
 
 // Check evaluates whether a capability is granted for an origin.
 func (s *Store) Check(rawURL, capability string) (allowed bool, state string) {
+	if IsAbsoluteHardGuardrail(capability) {
+		return false, StateDenied
+	}
 	if !IsGated(capability) {
 		return true, StateGranted
 	}
@@ -134,16 +238,21 @@ func (s *Store) Check(rawURL, capability string) (allowed bool, state string) {
 	origin := NormalizeOrigin(rawURL)
 	key := origin + "|" + capability
 
-	s.mu.RLock()
+	s.mu.Lock()
 	rec, ok := s.session[key]
-	s.mu.RUnlock()
-
 	now := time.Now()
 	if ok {
 		if rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now) {
-			return rec.State == StateGranted, rec.State
+			allowed := rec.State == StateGranted
+			if rec.Scope == ScopeOnce {
+				delete(s.session, key)
+			}
+			s.mu.Unlock()
+			return allowed, rec.State
 		}
+		delete(s.session, key)
 	}
+	s.mu.Unlock()
 
 	// Consult durable store
 	records, err := s.loadDurable()
@@ -164,6 +273,9 @@ func (s *Store) Check(rawURL, capability string) (allowed bool, state string) {
 
 // Grant grants a capability for an origin with a scope and TTL.
 func (s *Store) Grant(rawURL, capability, scope string, ttl time.Duration) error {
+	if IsAbsoluteHardGuardrail(capability) {
+		return fmt.Errorf("capability %q is an absolute hard guardrail and cannot be granted", capability)
+	}
 	origin := NormalizeOrigin(rawURL)
 	now := time.Now()
 	var expiresAt time.Time
@@ -266,15 +378,50 @@ func (s *Store) writeDurable(records []PermissionRecord) error {
 	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 		return err
 	}
+	unlock, err := p.Lock(f + ".lock")
+	if err == nil {
+		defer unlock()
+	}
+	return writeDurableLocked(f, records)
+}
 
+func writeDurableLocked(f string, records []PermissionRecord) error {
 	data, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(f, data, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(f), "perms-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, f); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (s *Store) saveDurable(rec PermissionRecord) error {
+	p := osport.Current()
+	f := p.PermissionsFile()
+	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+		return err
+	}
+	unlock, err := p.Lock(f + ".lock")
+	if err == nil {
+		defer unlock()
+	}
 	records, _ := s.loadDurable()
 	updated := false
 	for i, r := range records {
@@ -287,5 +434,5 @@ func (s *Store) saveDurable(rec PermissionRecord) error {
 	if !updated {
 		records = append(records, rec)
 	}
-	return s.writeDurable(records)
+	return writeDurableLocked(f, records)
 }

@@ -1,0 +1,48 @@
+---
+import Term from './Term.astro';
+import { MODE_A_LINES, MODE_B_LINES } from '../data/site';
+---
+
+<section class="section" id="modes" aria-labelledby="modes-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 03</span><span aria-hidden="true">/</span><span>two modes</span></p>
+      <h2 class="sec-title" id="modes-title">An isolated sandbox, or your real profile.</h2>
+      <p class="sec-note">Your everyday browser profile is never driven unless you attach to it on purpose.</p>
+    </div>
+
+    <div class="modes">
+      <div class="mode">
+        <p class="mode-tag"><b>Mode A</b><span aria-hidden="true">/</span><span>isolated sandbox</span></p>
+        <h3>Ephemeral. Nothing of yours is touched.</h3>
+        <p>
+          <code>bxw launch</code> starts a temporary agent instance on a dynamic CDP port with its own
+          profile directory. Log in once with <code>bxw login</code> and the session persists under
+          <code>%LOCALAPPDATA%\bxw\profiles\&lt;browser&gt;</code> — separate from your personal browser data.
+        </p>
+        <Term id="mode-a-term" title="powershell · isolated" lines={MODE_A_LINES} label="Copy the isolated sandbox commands" />
+        <ul class="mode-points">
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Isolated by default</strong> — own profile dir, own CDP port.</span></li>
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Persistent when you ask</strong> — <code>bxw login</code> keeps cookies and auth across runs.</span></li>
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Safe teardown</strong> — <code>bxw stop</code> kills only processes bound to bxw’s own profile dir.</span></li>
+        </ul>
+      </div>
+
+      <div class="mode">
+        <p class="mode-tag"><b>Mode B</b><span aria-hidden="true">/</span><span>real-profile attach</span></p>
+        <h3>Your logged-in session, driven only because you asked.</h3>
+        <p>
+          <code>bxw setup &lt;browser&gt;</code> flips one pref in the browser’s <code>Local State</code>, then you
+          restart it normally and target a profile by name. It bypasses Chromium 136’s default-profile
+          remote-debugging block without touching the profile itself. Revert at any time.
+        </p>
+        <Term id="mode-b-term" title="powershell · real profile" lines={MODE_B_LINES} label="Copy the real-profile commands" />
+        <ul class="mode-points">
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Explicit opt-in</strong> — <code>bxw setup edge</code> toggles <code>devtools.remote_debugging.user-enabled</code>.</span></li>
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Named profile only</strong> — <code>--profile "Default"</code> or <code>"Profile 1"</code>; never guessed.</span></li>
+          <li><span class="mk" aria-hidden="true">-</span><span><strong>Reversible</strong> — <code>bxw setup edge --revert</code> removes the flag.</span></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>

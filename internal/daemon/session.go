@@ -37,6 +37,7 @@ type TabConn struct {
 	ws       *websocket.Conn
 	seq      atomic.Uint64
 	mu       sync.Mutex
+	writeMu  sync.Mutex
 	pending  map[uint64]chan cdpResponse
 	subsMu   sync.RWMutex
 	subs     map[string][]chan jsonv2.Value
@@ -135,7 +136,10 @@ func (tc *TabConn) Call(ctx context.Context, method string, params, result any) 
 	tc.mu.Unlock()
 
 	req := cdpRequest{ID: id, Method: method, Params: params}
-	if err := wsjson.Write(ctx, tc.ws, req); err != nil {
+	tc.writeMu.Lock()
+	err := wsjson.Write(ctx, tc.ws, req)
+	tc.writeMu.Unlock()
+	if err != nil {
 		tc.mu.Lock()
 		delete(tc.pending, id)
 		tc.mu.Unlock()
@@ -218,7 +222,8 @@ type tabSession struct {
 	inFlightReqs map[network.RequestID]time.Time
 
 	// R2: Supervised reconnect support
-	d *Daemon
+	d           *Daemon
+	watchCancel context.CancelFunc
 }
 
 func (sess *tabSession) watchDialogs(ctx context.Context) {
@@ -281,7 +286,10 @@ func (sess *tabSession) location(ctx context.Context) (string, string) {
 	if err := sess.eval(ctx, `[location.href, document.title]`, &loc); err != nil || len(loc) != 2 {
 		return "", ""
 	}
-	return loc[0], loc[1]
+	title := loc[1]
+	title = strings.TrimPrefix(title, "● [bxw] ")
+	title = strings.TrimPrefix(title, "● bxw: ")
+	return loc[0], title
 }
 
 // logReconnect logs a reconnect attempt or outcome to diagnostics/logs.
@@ -388,11 +396,11 @@ func (sess *tabSession) ensureAlive(ctx context.Context) error {
 			}
 		}
 
-		// 3. Fallback to first non-empty tab
-		if !found && len(tabs) > 0 {
+		// 3. Only fall back to tabs[0] if there was no prior URL and only one tab exists
+		if !found && lastTargetURL == "" && len(tabs) == 1 {
 			targetTab = tabs[0]
 			found = true
-			logReconnect(browserName, tabID, fmt.Sprintf("falling back to tab %s (%s)", targetTab.ID, targetTab.URL))
+			logReconnect(browserName, tabID, fmt.Sprintf("falling back to single tab %s (%s)", targetTab.ID, targetTab.URL))
 			sess.id = targetTab.ID
 		}
 
@@ -419,17 +427,30 @@ func (sess *tabSession) ensureAlive(ctx context.Context) error {
 		_, _ = cdp.Call(initCtx, newConn, network.Enable, network.EnableParams{})
 		initCancel()
 
+		oldConn := sess.conn
+		oldID := tabID
 		sess.conn = newConn
 		sess.wsURL = targetTab.WS
 		sess.refs = make(map[string]cdp.BackendNodeID)
 		sess.refDescs = make(map[string]RefDescriptor)
+		if oldConn != nil {
+			_ = oldConn.Close()
+		}
 
-		// Restart watchers on new connection
-		sess.watchDialogs(context.Background())
-		sess.startDebugCapture(context.Background())
+		// Cancel old watchers before starting fresh ones on the new connection.
+		if sess.watchCancel != nil {
+			sess.watchCancel()
+		}
+		wctx, wcancel := context.WithCancel(context.Background())
+		sess.watchCancel = wcancel
+		sess.watchDialogs(wctx)
+		sess.startDebugCapture(wctx)
 
-		// Update daemon sessions map
+		// Update daemon sessions map, removing any stale old tab ID key.
 		sess.d.mu.Lock()
+		if oldID != "" && oldID != sess.id {
+			delete(sess.d.sessions, oldID)
+		}
 		sess.d.sessions[sess.id] = sess
 		sess.d.mu.Unlock()
 
@@ -455,8 +476,9 @@ func (sess *tabSession) eval(ctx context.Context, expr string, out any) error {
 		AwaitPromise:  &yes,
 	})
 	if err != nil {
-		// If call itself failed due to a sudden drop, try reconnect once more
-		if sess.ensureAlive(ctx) == nil {
+		// Only retry pure/non-mutating scripts after a sudden mid-call disconnect.
+		isMutating := strings.Contains(expr, ".click(") || strings.Contains(expr, ".submit(") || strings.Contains(expr, ".dispatchEvent(")
+		if !isMutating && sess.ensureAlive(ctx) == nil {
 			res, err = cdp.Call(ctx, sess.conn, runtime.Evaluate, runtime.EvaluateParams{
 				Expression:    expr,
 				ReturnByValue: &yes,
@@ -554,19 +576,26 @@ func (sess *tabSession) tagBackend(ctx context.Context, el string, backend cdp.B
 	return fmt.Sprintf(`[data-bxw-ref=%q]`, el), nil
 }
 
-// settle waits for navigations to complete and DOM mutations to quiet down.
+// settle waits for navigations (event-driven via Page.loadEventFired / frameStoppedLoading)
+// and DOM mutations to quiet down with a tight adaptive floor.
 func (sess *tabSession) settle(ctx context.Context, started *atomic.Bool) {
-	time.Sleep(100 * time.Millisecond)
 	if started.Load() {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) && ctx.Err() == nil {
-			var state string
-			_ = sess.eval(ctx, `document.readyState`, &state)
-			if state == "complete" {
-				break
+		loadEvents, cancelLoad := sess.conn.Subscribe("Page.loadEventFired")
+		frameEvents, cancelFrame := sess.conn.Subscribe("Page.frameStoppedLoading")
+		var state string
+		_ = sess.eval(ctx, `document.readyState`, &state)
+		if state != "complete" {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+			case <-loadEvents:
+			case <-frameEvents:
 			}
-			time.Sleep(100 * time.Millisecond)
+			timer.Stop()
 		}
+		cancelLoad()
+		cancelFrame()
 	}
 	_ = sess.eval(ctx, stableDOMJS, nil)
 }
@@ -574,8 +603,8 @@ func (sess *tabSession) settle(ctx context.Context, started *atomic.Bool) {
 const stableDOMJS = `new Promise(resolve => {
 	let quiet;
 	const done = () => { observer.disconnect(); resolve(true); };
-	const observer = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 100); });
+	const observer = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 40); });
 	observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
-	quiet = setTimeout(done, 100);
-	setTimeout(done, 1000);
+	quiet = setTimeout(done, 40);
+	setTimeout(done, 350);
 })`

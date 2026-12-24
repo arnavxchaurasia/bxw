@@ -1,0 +1,114 @@
+---
+import Term from './Term.astro';
+import { LINKS, GH_FALLBACK, STARTER_TASKS, DEV_QUICKSTART, FLOW_LINKS } from '../data/site';
+---
+
+<section class="section" id="contribute" aria-labelledby="contribute-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 10</span><span aria-hidden="true">/</span><span>contribute</span></p>
+      <h2 class="sec-title" id="contribute-title">A young repo with visible edges. That’s the invitation.</h2>
+      <p class="sec-note">Good first issues, a dev quickstart, and the lines that don’t move.</p>
+    </div>
+
+    <div class="contrib-grid">
+      <div class="contrib-col">
+        <div class="prose">
+          <p>
+            Help is wanted in four directions: <strong>new CDP capabilities</strong> the accessibility tree does
+            not cover yet, <strong>cross-browser edge cases on Windows</strong> (Vivaldi profile naming, ARM64
+            builds), <strong>MCP client integrations</strong> tested against real configs, and <strong>docs</strong> that
+            keep the README honest. If you drive a browser with an agent every day and hit a wall, a precise bug
+            report is a contribution too.
+          </p>
+        </div>
+
+        <dl class="gh-stats" aria-label="GitHub repository activity">
+          <div class="gh-stat">
+            <dt class="k">Stars</dt>
+            <dd class="v" data-gh="stars" data-fallback={GH_FALLBACK.stars}>{GH_FALLBACK.stars}</dd>
+          </div>
+          <div class="gh-stat">
+            <dt class="k">Forks</dt>
+            <dd class="v" data-gh="forks" data-fallback={GH_FALLBACK.forks}>{GH_FALLBACK.forks}</dd>
+          </div>
+          <div class="gh-stat">
+            <dt class="k">Watchers</dt>
+            <dd class="v" data-gh="watchers" data-fallback={GH_FALLBACK.watchers}>{GH_FALLBACK.watchers}</dd>
+          </div>
+        </dl>
+
+        <div>
+          <p class="sub-label" id="issues-label">Good first issues</p>
+          <ol class="issues" id="issues-list" aria-labelledby="issues-label">
+            {
+              STARTER_TASKS.map((t) => (
+                <li class="issue">
+                  <a href={LINKS.issues} rel="noopener">{t.title}</a>
+                  <span class="tag">{t.label}</span>
+                  <span class="note">{t.note}</span>
+                </li>
+              ))
+            }
+          </ol>
+          <p class="issues-src" id="issues-src">curated starter tasks — labeled GitHub issues replace this list when open ones exist</p>
+        </div>
+
+        <div class="star-row" aria-label="Star, watch, or fork bxw on GitHub">
+          <a class="star-btn" href={LINKS.repo} rel="noopener">
+            <span class="mk" aria-hidden="true">★</span><span class="k">star</span><span class="v" data-gh="stars" data-fallback={GH_FALLBACK.stars}>{GH_FALLBACK.stars}</span>
+          </a>
+          <a class="star-btn" href={LINKS.watchers} rel="noopener">
+            <span class="mk" aria-hidden="true">◎</span><span class="k">watch</span><span class="v" data-gh="watchers" data-fallback={GH_FALLBACK.watchers}>{GH_FALLBACK.watchers}</span>
+          </a>
+          <a class="star-btn" href={LINKS.forks} rel="noopener">
+            <span class="mk" aria-hidden="true">⑂</span><span class="k">fork</span><span class="v" data-gh="forks" data-fallback={GH_FALLBACK.forks}>{GH_FALLBACK.forks}</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="contrib-col">
+        <div class="dev-term">
+          <p class="sub-label">Dev quickstart</p>
+          <Term
+            id="dev-term"
+            title="powershell · from source"
+            lines={DEV_QUICKSTART}
+            caret
+            label="Copy the developer quickstart commands"
+          />
+          <p class="panel-note">
+            Go 1.23+ is the only toolchain. The hexagonal <code>osport.Platform</code> port keeps core logic free of
+            <code> runtime.GOOS</code>, and CI cross-compiles on Linux and macOS against the stub — so Windows-only
+            code can’t leak into the core.
+          </p>
+        </div>
+
+        <div>
+          <p class="sub-label">Contribution flow</p>
+          <ul class="flow">
+            {
+              FLOW_LINKS.map((f) => (
+                <li>
+                  <a href={f.href} rel="noopener">{f.label}</a>
+                  <span class="note">{f.note}</span>
+                  <span class="arrow" aria-hidden="true">↗</span>
+                </li>
+              ))
+            }
+          </ul>
+        </div>
+
+        <div class="ethos">
+          <p class="sub-label">Project ethos — the lines that don’t move</p>
+          <p>
+            <strong>Zero telemetry.</strong> No outbound requests, no analytics, no phone-home.
+            <strong> Challenges are detected, never defeated</strong> — no CAPTCHA solving, no stealth, no
+            fingerprint spoofing. <strong>Profile isolation by default.</strong> Contributions that bend any of these
+            won’t be merged, however useful they look.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

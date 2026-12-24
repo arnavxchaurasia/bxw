@@ -155,40 +155,29 @@ func TestS1RedactionLive(t *testing.T) {
 	noRedactResp := d.dispatch(noRedactReq)
 	noRedactResp = d.maybeRedact(noRedactReq, noRedactResp)
 	if noRedactResp.Error == "" {
-		t.Fatal("expected no-redact to fail without permission grant, but it succeeded")
-	}
-	if !strings.Contains(noRedactResp.Error, "no-redact requires permission grant") {
-		t.Fatalf("unexpected error message for ungranted no-redact: %s", noRedactResp.Error)
+		t.Fatal("expected no-redact to fail as a hard guardrail, but it succeeded")
 	}
 
-	// 5. Grant permission for the origin and verify opt-out succeeds
+	// 5. S1 hard guardrail: Grant(CapNoRedact) must be rejected and no-redact must stay denied.
 	origin := perms.NormalizeOrigin(ts.URL)
-	if err := perms.Default().Grant(origin, perms.CapNoRedact, perms.ScopeSession, 1*time.Hour); err != nil {
-		t.Fatalf("grant perms: %v", err)
+	if err := perms.Default().Grant(origin, perms.CapNoRedact, perms.ScopeSession, 1*time.Hour); err == nil {
+		t.Fatalf("expected Grant(CapNoRedact) to be rejected as an absolute hard guardrail")
 	}
 
-	grantedResp := d.dispatch(noRedactReq)
-	grantedResp = d.maybeRedact(noRedactReq, grantedResp)
-	if grantedResp.Error != "" {
-		t.Fatalf("no-redact failed after grant: %s", grantedResp.Error)
-	}
-	grantedSnapStr := string(grantedResp.Data)
-	if strings.Contains(grantedSnapStr, "[REDACTED]") {
-		t.Fatalf("granted snapshot should not contain [REDACTED]: %s", grantedSnapStr)
+	stillDeniedResp := d.dispatch(noRedactReq)
+	stillDeniedResp = d.maybeRedact(noRedactReq, stillDeniedResp)
+	if stillDeniedResp.Error == "" {
+		t.Fatalf("expected no-redact to remain denied after rejected Grant")
 	}
 
-	// Test storage with no-redact after grant
-	grantedStorageReq := Request{
+	// Storage with no_redact must also remain denied.
+	deniedStorageReq := Request{
 		Op:   "storage",
 		Args: map[string]any{"tab": tabID, "no_redact": true},
 	}
-	grantedStorageResp := d.dispatch(grantedStorageReq)
-	grantedStorageResp = d.maybeRedact(grantedStorageReq, grantedStorageResp)
-	if grantedStorageResp.Error != "" {
-		t.Fatalf("no-redact storage failed after grant: %s", grantedStorageResp.Error)
-	}
-	grantedStorageStr := string(grantedStorageResp.Data)
-	if !strings.Contains(grantedStorageStr, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9") {
-		t.Fatalf("granted storage should contain raw JWT: %s", grantedStorageStr)
+	deniedStorageResp := d.dispatch(deniedStorageReq)
+	deniedStorageResp = d.maybeRedact(deniedStorageReq, deniedStorageResp)
+	if deniedStorageResp.Error == "" {
+		t.Fatalf("expected no-redact storage to remain denied")
 	}
 }

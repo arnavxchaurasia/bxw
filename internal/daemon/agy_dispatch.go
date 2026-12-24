@@ -20,6 +20,7 @@ import (
 
 	"bxw/internal/applicant"
 	"bxw/internal/contextmgr"
+	"bxw/internal/history"
 	"bxw/internal/orchestrator"
 	"bxw/internal/osport"
 	"bxw/internal/perms"
@@ -628,6 +629,34 @@ func (d *Daemon) buildOverlayPrompt(profileDir, title, subtitle string, urgent b
 	return osport.OverlayPrompt{
 		ProfileDir: profileDir,
 		Browser:    d.br.Label,
+		Mode:       string(d.currentMode()),
+		OnSetMode: func(raw string) string {
+			m, ok := perms.ParseMode(raw)
+			if !ok {
+				return string(d.currentMode())
+			}
+			d.setMode(m)
+			_ = history.Log(d.br.Name, "", "", "", "operating mode set to "+string(m)+" (overlay)", "audit")
+			return string(m)
+		},
+		OnSiteBadge: func(tabID string) string {
+			var tabURL string
+			if tabID != "" {
+				if t, err := d.findTab(tabID); err == nil {
+					tabURL = t.URL
+				}
+			}
+			if tabURL == "" {
+				if tabs, err := d.listTabs(); err == nil && len(tabs) > 0 {
+					tabURL = tabs[0].URL
+				}
+			}
+			if tabURL == "" {
+				return ""
+			}
+			prof, _ := perms.ObserveSite(tabURL)
+			return perms.FormatSiteBadge(prof)
+		},
 		Title:      title,
 		Subtitle:   subtitle,
 		Urgent:     urgent,
@@ -745,6 +774,11 @@ func (d *Daemon) buildOverlayPrompt(profileDir, title, subtitle string, urgent b
 				_ = perms.Default().Grant(origin, capName, perms.ScopeOnce, 5*time.Minute)
 			}
 		},
+		OnApproveSession: func(origin, capName string) {
+			if origin != "" && capName != "" {
+				_ = perms.Default().Grant(origin, capName, perms.ScopeSession, 0)
+			}
+		},
 		OnApproveAlways: func(origin, capName string) {
 			if origin != "" && capName != "" {
 				_ = perms.Default().Grant(origin, capName, perms.ScopeAlways, 0)
@@ -757,6 +791,44 @@ func (d *Daemon) buildOverlayPrompt(profileDir, title, subtitle string, urgent b
 		OnGetProfile: func() string {
 			return applicantProfileSummary("")
 		},
+		OnDevWatch: func() string {
+			tabID := d.getActiveTabID()
+			if tabID == "" {
+				if tabs, err := d.listTabs(); err == nil && len(tabs) > 0 {
+					tabID = tabs[0].ID
+				}
+			}
+			if tabID == "" {
+				return ""
+			}
+			rep, err := d.devReport(tabID, 8*time.Second)
+			if err != nil {
+				return ""
+			}
+			raw, _ := json.Marshal(rep)
+			return string(raw)
+		},
+		OnAPIRequest: func(method, reqURL, headers, body string) string {
+			tabID := d.getActiveTabID()
+			if tabID == "" {
+				if tabs, err := d.listTabs(); err == nil && len(tabs) > 0 {
+					tabID = tabs[0].ID
+				}
+			}
+			resp, err := d.apiRequest(tabID, APIRequestParams{
+				Method:  method,
+				URL:     reqURL,
+				Headers: parseHeaderInput(headers),
+				Body:    body,
+				InPage:  true,
+			}, 15*time.Second)
+			if err != nil {
+				raw, _ := json.Marshal(map[string]any{"error": err.Error()})
+				return string(raw)
+			}
+			raw, _ := json.Marshal(resp)
+			return string(raw)
+		},
 		OnRequestPreview: func() string {
 			tabID := d.getActiveTabID()
 			if tabID == "" {
@@ -764,7 +836,8 @@ func (d *Daemon) buildOverlayPrompt(profileDir, title, subtitle string, urgent b
 					tabID = tabs[0].ID
 				}
 			}
-			raw, err := d.screenshot(tabID, 3*time.Second)
+			// Background preview: never activate/focus the browser window.
+			raw, err := d.screenshotOpts(tabID, 3*time.Second, false)
 			if err != nil || len(raw) == 0 {
 				return ""
 			}

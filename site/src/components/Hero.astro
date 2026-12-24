@@ -1,0 +1,43 @@
+---
+import Term from './Term.astro';
+import { HERO_LINES, LINKS, REPO } from '../data/site';
+---
+
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">
+        <span aria-hidden="true">//</span>
+        <span>Browser Exec, Windows</span>
+        <span class="tag">bxw</span>
+      </p>
+      <h1 id="hero-title">Let your agent use the browser you already have open.<span class="caret" aria-hidden="true"></span></h1>
+      <p class="hero-sub">
+        <strong>bxw</strong> is a single-binary Go CLI and MCP server that lets AI coding agents drive a real,
+        logged-in Chromium browser — Edge, Brave, Chrome, Vivaldi — over CDP, by profile, using
+        accessibility-tree diffs instead of screenshots.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#install">Install <span class="arr" aria-hidden="true">↓</span></a>
+        <a class="btn btn-ghost" href={LINKS.repo} rel="noopener">View on GitHub <span class="arr" aria-hidden="true">↗</span></a>
+      </div>
+      <p class="hero-meta">
+        <span>Windows 10 · 11</span>
+        <span>x64 + ARM64</span>
+        <span>{REPO.license}</span>
+        <span>v{REPO.version}</span>
+      </p>
+    </div>
+    <div class="hero-term">
+      <Term
+        id="hero-term"
+        title="powershell · quickstart"
+        lines={HERO_LINES}
+        caret
+        accentTop
+        label="Copy the quickstart commands"
+        bodyLabel="Quickstart terminal: launch Edge, list tabs, take a budgeted snapshot, click a ref"
+      />
+    </div>
+  </div>
+</section>

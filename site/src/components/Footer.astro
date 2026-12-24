@@ -1,0 +1,53 @@
+---
+import { REPO, LINKS } from '../data/site';
+---
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="bxw — back to top"><span class="gt" aria-hidden="true">&gt;</span><span>bxw</span></a>
+        <p>
+          Browser Exec, Windows. Drive the Chromium browser you already have open — by profile, over CDP,
+          from an AI coding agent.
+        </p>
+      </div>
+
+      <div>
+        <h2>Project</h2>
+        <ul>
+          <li><a href={LINKS.repo} rel="noopener">GitHub</a></li>
+          <li><a href={LINKS.releases} rel="noopener">Releases</a></li>
+          <li><a href={LINKS.issues} rel="noopener">Issues</a></li>
+          <li><a href={LINKS.npm} rel="noopener">npm · bxw</a></li>
+          <li><a href={LINKS.licenseFile} rel="noopener">LICENSE · {REPO.license}</a></li>
+        </ul>
+      </div>
+
+      <div>
+        <h2>Docs</h2>
+        <ul>
+          <li><a href={LINKS.readme} rel="noopener">README</a></li>
+          <li><a href={LINKS.security} rel="noopener">SECURITY.md</a></li>
+          <li><a href={LINKS.contributing} rel="noopener">CONTRIBUTING.md</a></li>
+          <li><a href={LINKS.coc} rel="noopener">Code of Conduct</a></li>
+          <li><a href={LINKS.changelog} rel="noopener">CHANGELOG.md</a></li>
+        </ul>
+      </div>
+
+      <div>
+        <h2>Siblings</h2>
+        <ul>
+          <li><span class="sib">bx <small>macOS sibling · same agent-browser idea</small></span></li>
+          <li><span class="sib">wx <small>OS-wide Windows exec</small></span></li>
+          <li><a href={LINKS.profile} rel="noopener">More by {REPO.author} ↗</a></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer-base">
+      <span><b>{REPO.license}</b> © {REPO.year} {REPO.author}</span>
+      <span>Built with Astro · self-hosted woff2 · no analytics, no trackers</span>
+    </div>
+  </div>
+</footer>

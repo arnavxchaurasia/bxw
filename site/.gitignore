@@ -1,0 +1,13 @@
+# dependencies & build output
+node_modules/
+dist/
+.astro/
+.vercel/
+
+# local logs
+*.log
+preview.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,92 @@
+---
+import { DAEMON_INTERNALS, ARCH_ASCII, TECH_FACTS } from '../data/site';
+---
+
+<section class="section" id="architecture" aria-labelledby="arch-title">
+  <div class="wrap section-grid">
+    <div class="sec-head">
+      <p class="sec-label"><span class="n">§ 08</span><span aria-hidden="true">/</span><span>architecture</span></p>
+      <h2 class="sec-title" id="arch-title">One binary, one daemon, one socket.</h2>
+      <p class="sec-note">A hexagonal core; Windows specifics live behind a single port. The diagram is the data flow, top to bottom.</p>
+    </div>
+
+    <div>
+      <div class="arch-flow" role="group" aria-label="bxw data flow: agent to CLI and MCP server to daemon to Chromium browser over CDP">
+        <div class="arch-box">
+          <span class="arch-k">Agent</span>
+          <span class="arch-t">Claude Desktop · Cursor · Antigravity · Codex · Cline</span>
+          <span class="arch-s">plans a step, calls a bxw tool or CLI verb</span>
+        </div>
+
+        <div class="arch-link" aria-hidden="true">
+          <span class="rail"></span>
+          <span class="lbl"><b>stdio · MCP JSON-RPC 2.0</b> — or — CLI invocation</span>
+        </div>
+
+        <div class="arch-box arch-box--bin">
+          <span class="arch-k">Binary</span>
+          <span class="arch-t">bxw CLI &amp; MCP server</span>
+          <span class="arch-s">single static Go binary · no runtime · no DLLs · 28 MCP tools · zero telemetry</span>
+        </div>
+
+        <div class="arch-link" aria-hidden="true">
+          <span class="rail"></span>
+          <span class="lbl"><b>AF_UNIX socket RPC</b> — Windows domain socket, one singleton daemon per browser</span>
+        </div>
+
+        <div class="arch-box arch-box--daemon">
+          <span class="arch-k">Daemon</span>
+          <span class="arch-t">bxw daemon</span>
+          <ul class="arch-inner">
+            {DAEMON_INTERNALS.map((d) => (
+              <li><span class="mk" aria-hidden="true">-</span><span>{d}</span></li>
+            ))}
+          </ul>
+        </div>
+
+        <div class="arch-link" aria-hidden="true">
+          <span class="rail"></span>
+          <span class="lbl"><b>CDP over WebSocket</b> — loopback only, browser you launched</span>
+        </div>
+
+        <div class="arch-box">
+          <span class="arch-k">Browser</span>
+          <span class="arch-t">Chromium — Edge · Brave · Chrome · Vivaldi · Chromium</span>
+          <span class="arch-s">isolated profile directory, or the profile you explicitly attached</span>
+        </div>
+      </div>
+
+      <div class="arch-below">
+        <div class="hex">
+          <h3>Hexagonal OS abstraction — osport.Platform</h3>
+          <p>
+            Core automation logic never branches on <code>runtime.GOOS</code>. Everything Windows-specific is
+            sequestered behind the port, and a stub keeps the core building on Linux and macOS for CI.
+          </p>
+          <div class="hex-paths">
+            <div><code>core (snapshot · refs · tools · orchestration)</code><span>pure Go</span></div>
+            <div><code>internal/osport/platform_windows.go</code><span>registry · App Paths · Local State · Toolhelp32</span></div>
+            <div><code>internal/osport/platform_other.go</code><span>stub for Linux/macOS CI</span></div>
+          </div>
+        </div>
+
+        <div class="facts">
+          <h3>Tech facts</h3>
+          <dl>
+            {TECH_FACTS.map(([k, v]) => (
+              <div class="facts-row">
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </div>
+
+      <details class="ascii">
+        <summary>ASCII fallback (from README.md)</summary>
+        <pre aria-label="Boxed architecture diagram">{ARCH_ASCII}</pre>
+      </details>
+    </div>
+  </div>
+</section>
