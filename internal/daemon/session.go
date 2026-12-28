@@ -224,6 +224,9 @@ type tabSession struct {
 	// R2: Supervised reconnect support
 	d           *Daemon
 	watchCancel context.CancelFunc
+
+	// GIF screen recording (nil unless a recording is in progress)
+	gifRec *gifRecorder
 }
 
 func (sess *tabSession) watchDialogs(ctx context.Context) {

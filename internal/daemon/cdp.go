@@ -72,6 +72,16 @@ func (d *Daemon) launchWithOptions(headless bool, targetURL string, realProfile 
 	devToolsPortPath := filepath.Join(profileDir, "DevToolsActivePort")
 	_ = os.Remove(devToolsPortPath)
 
+	// cdpFromProfile returned false, so no CDP instance is answering — but a
+	// non-CDP process (e.g. one started by `bxw login`, which launches without
+	// remote debugging) may still hold Chromium's SingletonLock on this
+	// user-data-dir. If so, a second process with the same --user-data-dir is
+	// routed to it and our --remote-debugging-port is silently ignored, so
+	// DevToolsActivePort never appears and pollDevToolsActivePort times out
+	// ("not created within 15s"). Evict any process holding this bxw-managed
+	// profile dir first — the same thing `bxw login` does before it spawns.
+	_, _ = p.KillByProfileDir(profileDir)
+
 	args := []string{
 		"--remote-debugging-port=0",
 		"--user-data-dir=" + profileDir,
@@ -355,7 +365,20 @@ func waitCDP(port int, d time.Duration) error {
 	return fmt.Errorf("CDP did not come up on 127.0.0.1:%d", port)
 }
 
-// discoverPortWithRetry retries discoverPort with backoff
+// portSourcesExist reports whether any on-disk port source discoverPort reads
+// is present. When none exist, no browser is running or starting up, so there
+// is nothing a retry could wait for.
+func (d *Daemon) portSourcesExist() bool {
+	if _, err := os.Stat(filepath.Join(d.br.DataDir, "DevToolsActivePort")); err == nil {
+		return true
+	}
+	if _, err := os.Stat(portFile(osport.Current(), d.br.Name)); err == nil {
+		return true
+	}
+	return false
+}
+
+// discoverPortWithRetry retries discoverPort with backoff.
 func (d *Daemon) discoverPortWithRetry(attempts int, initialDelay time.Duration) (int, error) {
 	var lastErr error
 	delay := initialDelay
@@ -365,8 +388,17 @@ func (d *Daemon) discoverPortWithRetry(attempts int, initialDelay time.Duration)
 			return port, nil
 		}
 		lastErr = err
-		time.Sleep(delay)
-		delay = delay * 2
+		// Fast-fail: with no port-source file on disk nothing is running or
+		// coming up, so further retries only burn backoff sleeps — the reported
+		// 10-13s `list tabs` hang when no browser is running. Keep retrying only
+		// when a port file exists (a just-launched browser may still be binding).
+		if !d.portSourcesExist() {
+			return 0, lastErr
+		}
+		if i < attempts-1 { // no sleep after the final attempt
+			time.Sleep(delay)
+			delay = delay * 2
+		}
 	}
 	return 0, lastErr
 }

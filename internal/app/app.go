@@ -85,6 +85,8 @@ func Run(args []string) error {
 		return runQuery(args[1:])
 	case "screenshot":
 		return runScreenshot(args[1:])
+	case "gif":
+		return runGif(args[1:])
 	case "click":
 		return runClick(args[1:])
 	case "hover":
@@ -221,6 +223,12 @@ usage:
   bxw query <tab> [flags]             filter and rank elements by role, name, text, proximity
                                       flags: --role <r>, --name <n>, --text <t>, --near <label>, --limit <k>, --json
   bxw screenshot <tab> [flags]        capture viewport PNG, saving to cache (prints bxw://cache link)
+  bxw gif <tab> <start|stop|status>   record the browser as an animated GIF (CDP screencast; stop needs --out <file.gif>)
+                                      flags: --fps N, --max-width N, --quality N, --max-seconds N
+  bxw gif <tab> caption "<text>"      burn a timed subtitle into the recording (--at ms|now, --for ms, --color c)
+  bxw gif <tab> annotate <box|arrow|text> [--text t] (--sel <css>|--ref e12 | --x f --y f [--w f --h f])
+                                      highlight/point at an element (bxw senses its rect), or give 0..1 frame fractions;
+                                      flags: --at ms|now, --for ms, --color name|#rrggbb
                                       flags: --out <file>
   bxw click <tab> <ref|sel> [--double] [--wait] [--dry-run] [--verbose] click an element by ref or CSS selector
   bxw hover <tab> <ref|sel> [--verbose] hover over an element by ref or CSS selector
@@ -780,6 +788,219 @@ func runScreenshot(args []string) error {
 		return nil
 	}
 	fmt.Printf("%s (%s)\n", shotPath, uri)
+	return nil
+}
+
+// runGif records the browser as an animated GIF via the daemon's CDP screencast.
+// Usage: bxw gif <tab> start [--fps N --max-width N --quality N --max-seconds N]
+//
+//	bxw gif <tab> stop --out <file.gif>
+//	bxw gif <tab> status
+func runGif(args []string) error {
+	gifAtoi := func(s string) int { n, _ := strconv.Atoi(s); return n }
+	gifAtof := func(s string) float64 { f, _ := strconv.ParseFloat(s, 64); return f }
+	var pos []string
+	var browserName, outFile, kind, text, colorName, atStr, target string
+	fps, maxWidth, quality, maxSeconds, forMs := 0, 0, 0, 0, 0
+	x, y, w, h := 0.0, 0.0, 0.0, 0.0
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() string {
+			if i+1 < len(args) {
+				i++
+				return args[i]
+			}
+			return ""
+		}
+		kv := func(flag string) (string, bool) {
+			if strings.HasPrefix(a, flag+"=") {
+				return strings.TrimPrefix(a, flag+"="), true
+			}
+			return "", false
+		}
+		switch {
+		case a == "--browser":
+			browserName = next()
+		case a == "--out":
+			outFile = next()
+		case a == "--fps":
+			fps = gifAtoi(next())
+		case a == "--max-width":
+			maxWidth = gifAtoi(next())
+		case a == "--quality":
+			quality = gifAtoi(next())
+		case a == "--max-seconds":
+			maxSeconds = gifAtoi(next())
+		case a == "--kind":
+			kind = next()
+		case a == "--text":
+			text = next()
+		case a == "--color":
+			colorName = next()
+		case a == "--sel", a == "--ref", a == "--target":
+			target = next()
+		case a == "--at":
+			atStr = next()
+		case a == "--for":
+			forMs = gifAtoi(next())
+		case a == "--x":
+			x = gifAtof(next())
+		case a == "--y":
+			y = gifAtof(next())
+		case a == "--w":
+			w = gifAtof(next())
+		case a == "--h":
+			h = gifAtof(next())
+		case strings.HasPrefix(a, "--"):
+			if v, ok := kv("--browser"); ok {
+				browserName = v
+			} else if v, ok := kv("--out"); ok {
+				outFile = v
+			} else if v, ok := kv("--kind"); ok {
+				kind = v
+			} else if v, ok := kv("--text"); ok {
+				text = v
+			} else if v, ok := kv("--color"); ok {
+				colorName = v
+			} else if v, ok := kv("--sel"); ok {
+				target = v
+			} else if v, ok := kv("--ref"); ok {
+				target = v
+			} else if v, ok := kv("--target"); ok {
+				target = v
+			} else if v, ok := kv("--at"); ok {
+				atStr = v
+			} else if v, ok := kv("--fps"); ok {
+				fps = gifAtoi(v)
+			} else if v, ok := kv("--max-width"); ok {
+				maxWidth = gifAtoi(v)
+			} else if v, ok := kv("--quality"); ok {
+				quality = gifAtoi(v)
+			} else if v, ok := kv("--max-seconds"); ok {
+				maxSeconds = gifAtoi(v)
+			} else if v, ok := kv("--for"); ok {
+				forMs = gifAtoi(v)
+			} else if v, ok := kv("--x"); ok {
+				x = gifAtof(v)
+			} else if v, ok := kv("--y"); ok {
+				y = gifAtof(v)
+			} else if v, ok := kv("--w"); ok {
+				w = gifAtof(v)
+			} else if v, ok := kv("--h"); ok {
+				h = gifAtof(v)
+			}
+		default:
+			pos = append(pos, a)
+		}
+	}
+
+	sub, tab := "", ""
+	for _, p := range pos {
+		switch p {
+		case "start", "stop", "status", "caption", "annotate":
+			sub = p
+		case "box", "arrow", "text":
+			// annotation kind as a bare positional (e.g. `gif <tab> annotate arrow`)
+			if kind == "" {
+				kind = p
+			} else if tab == "" {
+				tab = p
+			}
+		default:
+			if tab == "" {
+				tab = p
+			} else if text == "" {
+				// allow a bare positional caption/annotation message
+				text = p
+			}
+		}
+	}
+	if sub == "" {
+		return exit.New(exit.Usage, "usage: bxw gif <tab> <start|stop|status|caption|annotate> [flags] (caption/annotate take --text; annotate takes --kind box|arrow|text --x --y [--w --h]; positions are 0..1 fractions of the frame)")
+	}
+
+	atMs := -1
+	if atStr != "" && atStr != "now" {
+		atMs = gifAtoi(atStr)
+	}
+
+	name, err := resolveBrowser(browserName)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "caption":
+		if text == "" {
+			return exit.New(exit.Usage, "bxw gif caption requires --text \"...\" (or a quoted message)")
+		}
+		if _, err := daemon.Call(name, "gif_caption", map[string]any{
+			"tab": tab, "text": text, "at_ms": atMs, "for_ms": forMs, "color": colorName,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("caption queued on %s\n", tab)
+		return nil
+
+	case "annotate":
+		if kind == "" {
+			kind = "box"
+		}
+		if _, err := daemon.Call(name, "gif_annotate", map[string]any{
+			"tab": tab, "kind": kind, "text": text, "target": target,
+			"x": x, "y": y, "w": w, "h": h,
+			"at_ms": atMs, "for_ms": forMs, "color": colorName,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("%s annotation queued on %s\n", kind, tab)
+		return nil
+	case "start":
+		if _, err := daemon.Call(name, "gif_start", map[string]any{
+			"tab": tab, "fps": fps, "max_width": maxWidth, "quality": quality, "max_seconds": maxSeconds,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("recording started on %s — perform your actions, then: bxw gif %s stop --out <file.gif>\n", tab, tab)
+		return nil
+
+	case "status":
+		data, err := daemon.Call(name, "gif_status", map[string]any{"tab": tab})
+		if err != nil {
+			return err
+		}
+		var st struct {
+			Recording bool  `json:"recording"`
+			Frames    int   `json:"frames"`
+			Overlays  int   `json:"overlays"`
+			ElapsedMs int64 `json:"elapsed_ms"`
+		}
+		_ = json.Unmarshal(data, &st)
+		fmt.Printf("recording=%v frames=%d overlays=%d elapsed=%dms\n", st.Recording, st.Frames, st.Overlays, st.ElapsedMs)
+		return nil
+
+	case "stop":
+		if outFile == "" {
+			return exit.New(exit.Usage, "bxw gif stop requires --out <file.gif>")
+		}
+		data, err := daemon.Call(name, "gif_stop", map[string]any{"tab": tab})
+		if err != nil {
+			return err
+		}
+		var res struct {
+			Gif    []byte `json:"gif"`
+			Frames int    `json:"frames"`
+		}
+		if err := json.Unmarshal(data, &res); err != nil {
+			return exit.New(exit.Internal, "parse gif response: %v", err)
+		}
+		if err := os.WriteFile(outFile, res.Gif, 0o644); err != nil {
+			return exit.New(exit.User, "write %s: %v", outFile, err)
+		}
+		fmt.Printf("wrote %s (%d frames, %d bytes)\n", outFile, res.Frames, len(res.Gif))
+		return nil
+	}
 	return nil
 }
 
@@ -2705,8 +2926,18 @@ func runPerms(args []string) error {
 				scope = perms.ScopeAlways
 			}
 		}
-		if err := perms.Default().Grant(origin, capName, scope, 24*time.Hour); err != nil {
-			return exit.New(exit.Internal, "grant permission: %v", err)
+		// Persist the grant so it reaches the separate, long-running daemon
+		// process that actually enforces it. A plain (session) grant used to be
+		// written only to this short-lived CLI process's memory, so the daemon
+		// never saw it and `mode auto` kept prompting/blocking despite the grant.
+		var grantErr error
+		if scope == perms.ScopeAlways {
+			grantErr = perms.Default().Grant(origin, capName, perms.ScopeAlways, 0)
+		} else {
+			grantErr = perms.Default().GrantDurableTTL(origin, capName, 24*time.Hour)
+		}
+		if grantErr != nil {
+			return exit.New(exit.Internal, "grant permission: %v", grantErr)
 		}
 		fmt.Printf("granted %s for %s (scope: %s)\n", capName, origin, scope)
 		return nil

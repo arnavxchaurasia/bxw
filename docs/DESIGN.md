@@ -134,6 +134,10 @@ agent --(MCP: click {ref:e12})--> CLI --(UDS JSON-RPC {Op:"click",Args})--> daem
          -> CDP Input dispatch on [data-bxw-ref="e12"]
  daemon --(Response{Data|Error})--> CLI --(MCP result / stdout)--> agent
 ```
+A ref resolves directly through `backendNodeId`. A text/CSS target instead goes
+through the shared **interaction policy** (§4.3) before the CDP dispatch, so that
+cascading menus, popovers and virtualized lists are handled by one sensing layer
+rather than per-widget code.
 
 ### 4.2 Attach flow (the differentiated part)
 ```
@@ -146,6 +150,106 @@ bxw use brave --profile Work
   4. ensureDaemon(): spawn detached daemon, one CDP connect (one Allow) (V1)
   5. bindProfile(): nonce-probe correlation of BrowserContextID->folder (§9)
 ```
+
+### 4.3 Interaction policy (context-aware click/select)
+
+Every click-like action (`click`, `fill`'s checkbox/radio toggle, and its
+text-focus fallback) routes through **one** primitive — `pointerClick` /
+`pointerClickAt` in `internal/daemon/actions.go` — so the behaviour is defined
+once and future widgets need no new code. The policy *senses page state and
+adapts* in three stages:
+
+1. **Resolve — auto-waited, innermost, popup-scoped, visibility-independent.**
+   - **Auto-wait** (`waitResolve`): the target is polled until it lays out or the
+     timeout elapses, because a menu and its options often render a beat after the
+     action that opened them (e.g. the second-operand dropdown that appears after
+     an operator is chosen). Present targets return at once, so nothing is slowed.
+   - **Innermost element** (`innermost`): when a wrapper and the real leaf both
+     carry the text, the smallest matching element wins — a wrapper's centre is
+     often empty space, so clicking it hits nothing (Playwright's text engine uses
+     the same rule).
+   - **Popup-scoped, visibility-independent:** `resolveElementJS` detects the
+     active floating popup (ARIA `listbox`/`menu`/`dialog`, or a visible
+     absolute/fixed overlay with `z-index ≥ 100`) and, when one is open, prefers a
+     match **inside it — even when that match is currently scrolled out of the
+     popup's own view**. A menu can open already scrolled past the wanted option,
+     leaving an identical label (e.g. an already-filled field) as the only
+     *visible* copy; preferring the in-popup node by containment, not visibility,
+     stops the resolver grabbing the outside copy. Stage 2 then scrolls it in.
+   With no popup open the resolver is unchanged, so ordinary clicks are unaffected.
+2. **Reveal — container-only scroll, both directions.** `revealInContainer`
+   brings the target in by writing **only its nearest scrollable ancestor's
+   `scrollTop`**, never the outer page, whenever the target is outside that
+   container's visible band — above **or** below it (a menu may open scrolled past
+   the option). *Verified finding:* a CDP synthetic `mouseWheel` aimed at a popup
+   scrolls `window.scrollY`, not the element under the cursor (measured
+   `popScroll=0, winScroll=200`), which shifts the whole panel and dismisses
+   popovers that close on outer-panel scroll — so a wheel is **not** used.
+   `center` likewise scrolls only when off-screen and uses `block:'nearest'`.
+3. **Act — human-like pointer.** Move → dwell (`hoverSettleDelay`, so
+   hover-activated handlers commit) → press → hold (`clickHoldDelay`) → release.
+
+**Known ceiling (documented, not worked around):** editors that select on a
+*trusted* event and/or close on the focused field's *blur* (e.g. Bubble's
+expression popover) can still dismiss an option on a synthetic press, because
+coordinate-based CDP input cannot reorder the trust/blur sequence. The policy
+maximizes success on the general class without widget-specific hacks; that last
+case is left to a human click rather than a brittle patch.
+
+### 4.4 GIF screen recording (native, over CDP)
+
+bxw records the browser itself rather than depending on an external desktop
+recorder or the Claude-in-Chrome `gif_creator`. This keeps recording headless-safe,
+scriptable, and available to any MCP agent driving bxw.
+
+- **Capture.** `Page.startScreencast{format:jpeg, quality, maxWidth, maxFramesInFlight:2}`
+  streams JPEG frames via the `Page.screencastFrame` event. Each frame is **acked**
+  (`Page.screencastFrameAck`) to keep the stream flowing; Chrome downscales to `maxWidth`
+  server-side so frames arrive pre-sized.
+- **Buffering across calls.** A recording spans several CLI/MCP calls (start → actions →
+  stop), so the frame buffer lives on the `tabSession` (`gifRec *gifRecorder`). The
+  collector goroutine keeps at most one frame per `1/fps` and caps the buffer by both
+  `fps·maxSeconds` and a hard `gifMaxFrames` (900); a safety timer auto-stops after
+  `maxSeconds` (default/max 120 s) so a forgotten recording can't grow unbounded.
+- **Encode (stdlib only, no new deps).** On stop: `Page.stopScreencast`, then each JPEG is
+  decoded (`image/jpeg`), Floyd–Steinberg–dithered onto the 256-colour Plan9 palette
+  (`image/draw` + `image/color/palette`), and appended to an `image/gif` animation.
+  Per-frame delays are derived from **real capture timestamps**, so playback matches
+  wall-clock pacing. Loop count 0 (infinite).
+- **Surface.** Ops `gif_start` / `gif_caption` / `gif_annotate` / `gif_status` / `gif_stop`;
+  CLI `bxw gif <tab> <start|caption|annotate|stop|status> …`; MCP tool `gif{action,…}`.
+  `stop` returns the encoded bytes to the caller, which writes them to `--out`/`out`.
+
+#### 4.4.1 Caption / annotation track (silent-demo narration)
+
+So a demo can be narrated with on-screen text instead of a voice-over, the recorder carries
+an **overlay track**: a list of timed items the driving agent adds *as it performs actions*.
+**bxw renders; the AI agent authors** — bxw supplies the primitives, the agent decides what to
+say and where to point (it already knows element rects from `snapshot`/`eval`).
+
+- **Model.** Each overlay is `{start, end, kind, text, fx,fy,fw,fh, color}`. Positions are
+  **normalized 0..1 fractions of the frame**, so they map correctly regardless of the
+  screencast's scaled resolution. The agent need not compute them: an annotation may name a
+  **target** (a ref `e12` or a CSS/text selector) and **bxw senses the element's own rect**
+  (`getBoundingClientRect` ÷ `innerWidth/Height`, reusing the interaction-policy resolver),
+  then frames a box around it, points an arrow at its center, or places a label above it.
+  This is the "improve the design" step — the recorder is element-aware, not a dumb
+  coordinate sink. Raw fractions remain accepted for free-floating overlays. Timing is
+  "now" (elapsed since start) by default, or an explicit `at_ms`; each shows for `for_ms`
+  (default 2500). Kinds: `caption` (centered, word-wrapped subtitle bar at the bottom),
+  `text` (free label), `box` (highlight rectangle + optional label chip), `arrow`
+  (line + arrowhead from tail `fx,fy` to head `fw,fh`).
+- **Render.** At encode time, for each frame at time *t* every active overlay is composited
+  onto an RGBA copy **before** quantizing: annotations first, caption last (always on top).
+  Text uses `golang.org/x/image/font/basicfont` (7×13) nearest-neighbour upscaled ×2 for
+  legibility; shapes use `image/draw` fills + a Bresenham thick-line. This is the only
+  third-party dependency the recorder pulls in (`golang.org/x/image`).
+- **Verified** (local animation fixture, 2026-12-27): 8 fps recording with a caption, a
+  red labelled box and a yellow arrow → 19-frame GIF, 500×312; a dumped frame shows all
+  three overlays correctly composited over the live page. Base recording (no overlays):
+  6 fps × 3 s → 18-frame GIF, loop=0, total delay matching capture. Error paths
+  (stop-without-start, double-start, stop-without-out, bad annotation kind) return clean
+  usage errors.
 
 ---
 
@@ -217,8 +321,21 @@ Windows adapter implements each using the **verified** mechanisms:
 - `Terminate()` → `WM_CLOSE` to the main window else `TerminateProcess` (replaces
   `syscall.Kill`).
 - `SpawnDetached()` → `SysProcAttr{CreationFlags: CREATE_NEW_PROCESS_GROUP|DETACHED_PROCESS}`
-  (replaces `Setsid`).
+  (replaces `Setsid`), **plus Job Object breakaway** so the daemon/browser survive
+  the agent shell exiting (see below).
 - `LockExclusive()` → `LockFileEx` (replaces `syscall.Flock`).
+
+**Daemon survival across tool calls — Job Object breakaway** (`job_windows.go`).
+Agent/CI harnesses run bxw inside a Job Object with `KILL_ON_JOB_CLOSE`; every
+child dies when the shell command returns. `DETACHED_PROCESS`/process-group flags
+do **not** escape a job — only `CREATE_BREAKAWAY_FROM_JOB` does, and only when the
+job sets `BREAKAWAY_OK` (passing it otherwise fails `CreateProcess` with
+`ERROR_ACCESS_DENIED`). Design: a pure decision function maps the ambient job's
+limit flags → `{NotInJob, Silent, Explicit, Blocked}` (detected via lazily-bound
+`IsProcessInJob` + `QueryInformationJobObject`, failing safe to `Blocked`); the
+flag is added only in `Explicit`, with a retry-without-flag fallback if the policy
+changes mid-spawn. Where breakaway is impossible the process stays in the job and
+the existing lazy daemon relaunch + supervised reconnect is the safety net.
 
 ### 5.2 Exact divergences vs bx (verified source audit of `Facets-cloud/bx`)
 bx has **no build tags today**; these are the only Unix-bound spots. The Windows port
@@ -246,8 +363,9 @@ isolates each behind the port interface above.
 { "data": { "ok": true }, "error": null }
 ```
 Ops: `open, goto, click, hover, drag, fill, type, key, upload, dialog, close_tab,
-list_tabs, snapshot, read, screenshot, eval, wait, console, network, storage, performance,
-emulate, cdp`. Unknown op → `{"error":"unknown daemon op"}` (as in bx).
+list_tabs, snapshot, read, screenshot, gif_start, gif_caption, gif_annotate, gif_status,
+gif_stop, eval, wait, console, network, storage, performance, emulate, cdp`. Unknown op →
+`{"error":"unknown daemon op"}` (as in bx).
 
 ### 6.2 Snapshot / ref contract
 - Source: `Accessibility.getFullAXTree`.
@@ -259,7 +377,7 @@ emulate, cdp`. Unknown op → `{"error":"unknown daemon op"}` (as in bx).
 
 ### 6.3 MCP tool schema (per tool)
 `{ name, description, inputSchema(JSON Schema) }` grouped: **setup** (doctor, list_browsers,
-use, launch), **read** (list_tabs, snapshot, read, screenshot, eval, wait), **act**
+use, launch), **read** (list_tabs, snapshot, read, screenshot, gif, eval, wait), **act**
 (open/goto/click/fill/type/key/dialog/close_tab), **debug**
 (console/network/storage/performance/cdp).
 
@@ -347,7 +465,24 @@ contracts unchanged, so this code is shared with bx):
 
 ## 12. Testing strategy
 - **Unit:** discovery (registry+FS mocks), Local State parse (A6 fixtures), ref assignment,
-  JSON-RPC codec, path/env expansion, CommandLine parsing (A11 fixtures).
+  JSON-RPC codec, path/env expansion, CommandLine parsing (A11 fixtures); Job Object
+  breakaway decision table (`breakawayModeForLimits`, all four modes).
+- **Interaction policy (functional):** an isolated instance (`LOCALAPPDATA` → temp,
+  `BXW_ALLOW_LOCALHOST=1`) drives fixture pages with a decoy sharing the option's text
+  outside a popup that closes on outer-page scroll and on outside-press. Three scenarios,
+  all asserting the popup option is selected and `window.scrollY == 0`:
+  (a) the option **below the fold** inside the popup's scroller;
+  (b) the popup opened **already scrolled past** the option so it sits *above* the band
+      (the `royalty_pending` case) — resolver must pick the clipped in-popup node, not the
+      visible outside decoy, and scroll the menu up to it;
+  (c) with **no popup open**, the same text must still resolve to the decoy;
+  (d) an option that **renders ~600ms after** its trigger, with the text also
+      present on a wrapper element — asserts auto-wait polls until it appears and
+      the click lands on the innermost leaf (verified the resolved `center_x` is
+      the option's, not the wrapper's).
+  Together these guard the auto-wait, innermost-element, popup-scoped
+  (visibility-independent) match and the both-directions container-only reveal
+  against regression.
 - **Integration (windows-latest + local):** real Edge/Brave headless — attach, snapshot,
   click, type, read; assert the A8/A9 behaviors and the port-sweep fallback.
 - **E2E:** `bxw use → open → snapshot → fill → click → read` against a static test page
@@ -371,8 +506,13 @@ contracts unchanged, so this code is shared with bx):
 - **Tool registry:** each tool is `{name, schema, handler}` registered in one place; adding a
   feature = add a handler + an op, no core edits. CLI verb + MCP tool generated from the same
   registration.
+- **GIF screen recording + caption/annotation track (shipped):** native CDP-screencast
+  capture encoded to an animated GIF, with a timed overlay track (captions, labels, boxes,
+  arrows) for narrating a silent demo with on-screen text — `gif_start/caption/annotate/
+  status/stop` ops, `bxw gif` CLI, `gif` MCP tool (§4.4). No external recorder; text
+  rendering via `golang.org/x/image`.
 - **Capability plugins (roadmap):** out-of-process plugins invoked over the same JSON-RPC
-  (e.g. `bxw-record` GIF capture, `bxw-har` network export, DOM-diff watchers).
+  (e.g. `bxw-har` network export, DOM-diff watchers).
 - **Config:** `%APPDATA%\bxw\config.toml` (default browser, default profile, port range,
   agent-profile policy). `bxw config` reads/writes; env overrides for CI.
 - **Structured events:** `devlog` JSONL channel for observability / future reviewer loops.

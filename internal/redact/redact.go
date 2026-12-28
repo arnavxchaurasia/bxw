@@ -250,6 +250,9 @@ func isSensitiveKey(k string) bool {
 		"jwt", "session", "sessionid", "session_id", "sid", "cookie", "credentials":
 		return true
 	default:
-		return strings.Contains(k, "password") || strings.Contains(k, "secret") || strings.Contains(k, "token") || strings.Contains(k, "auth") || strings.Contains(k, "api_key") || strings.Contains(k, "api-key") || strings.Contains(k, "cookie")
+		// Substring fallbacks for compound keys. Note "auth" is deliberately NOT
+		// here: it matched benign data keys like "author", masking their values.
+		// "authorization"/"x-auth-token" etc. are covered by the exact list above.
+		return strings.Contains(k, "password") || strings.Contains(k, "secret") || strings.Contains(k, "token") || strings.Contains(k, "api_key") || strings.Contains(k, "api-key") || strings.Contains(k, "cookie")
 	}
 }

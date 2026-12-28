@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -262,7 +261,9 @@ func (winPlatform) Lock(path string) (func(), error) {
 }
 
 // SpawnDaemon launches the child daemon process detached with CREATE_NEW_PROCESS_GROUP
-// and DETACHED_PROCESS, logging stderr to logPath and returning stdout for the startup handshake.
+// and DETACHED_PROCESS (plus CREATE_BREAKAWAY_FROM_JOB where the ambient Job Object
+// permits it; see job_windows.go), logging stderr to logPath and returning stdout
+// for the startup handshake.
 func (winPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.ReadCloser, error) {
 	logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -271,15 +272,12 @@ func (winPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.R
 
 	cmd := exec.Command(self, "__daemon", "--browser", browser)
 	cmd.Stderr = logf
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
-	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		logf.Close()
 		return nil, nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd, windows.DETACHED_PROCESS); err != nil {
 		logf.Close()
 		return nil, nil, err
 	}
@@ -287,26 +285,23 @@ func (winPlatform) SpawnDaemon(self, browser, logPath string) (*os.Process, io.R
 	return cmd.Process, stdout, nil
 }
 
-// SpawnBrowser starts a browser executable detached in the background.
+// SpawnBrowser starts a browser executable detached in the background, breaking
+// away from the launching shell's Job Object where permitted so it survives the
+// command that started it.
 func (winPlatform) SpawnBrowser(exe string, args []string) error {
 	cmd := exec.Command(exe, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
-	}
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd, 0); err != nil {
 		return err
 	}
 	_ = cmd.Process.Release()
 	return nil
 }
 
-// SpawnDetached starts a process in its own group, detached from any console.
+// SpawnDetached starts a process in its own group, detached from any console and
+// (where the ambient Job Object permits) broken away from it so it outlives bxw.
 func (winPlatform) SpawnDetached(name string, args []string) (int, error) {
 	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
-	}
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd, 0); err != nil {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
