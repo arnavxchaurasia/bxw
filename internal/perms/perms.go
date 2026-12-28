@@ -304,6 +304,33 @@ func (s *Store) Grant(rawURL, capability, scope string, ttl time.Duration) error
 	return s.saveDurable(rec)
 }
 
+// GrantDurableTTL writes a durable, cross-process grant that expires after ttl.
+// Unlike a ScopeSession grant (which lives only in the granting process's
+// memory), this is persisted to the shared permissions file, so a grant made
+// from the short-lived `bxw perms grant` CLI actually reaches the long-running
+// daemon that performs and authorizes actions — otherwise `mode auto` keeps
+// prompting/blocking despite the grant. loadDurable honors ExpiresAt, so the
+// grant still self-expires after ttl.
+func (s *Store) GrantDurableTTL(rawURL, capability string, ttl time.Duration) error {
+	if IsAbsoluteHardGuardrail(capability) {
+		return fmt.Errorf("capability %q is an absolute hard guardrail and cannot be granted", capability)
+	}
+	origin := NormalizeOrigin(rawURL)
+	now := time.Now()
+	var expiresAt time.Time
+	if ttl > 0 {
+		expiresAt = now.Add(ttl)
+	}
+	return s.saveDurable(PermissionRecord{
+		Origin:     origin,
+		Capability: capability,
+		State:      StateGranted,
+		Scope:      ScopeSession,
+		GrantedAt:  now,
+		ExpiresAt:  expiresAt,
+	})
+}
+
 // Revoke revokes a permission grant for an origin.
 func (s *Store) Revoke(rawURL, capability string) error {
 	origin := NormalizeOrigin(rawURL)

@@ -308,6 +308,32 @@ func argBool(args map[string]any, k string) bool {
 	return false
 }
 
+func argInt(args map[string]any, k string) int {
+	switch v := args[k].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case string:
+		n, _ := strconv.Atoi(v)
+		return n
+	}
+	return 0
+}
+
+func argFloat(args map[string]any, k string) float64 {
+	switch v := args[k].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case string:
+		f, _ := strconv.ParseFloat(v, 64)
+		return f
+	}
+	return 0
+}
+
 func wrapMCPWebOutput(bName, origin, text string) string {
 	if origin == "" {
 		origin = "unknown"
@@ -929,6 +955,109 @@ func mcpTools() []mcpTool {
 					return "", exit.New(exit.Internal, "save screenshot: %v", err)
 				}
 				return fmt.Sprintf("%s (%s)", shotPath, uri), nil
+			},
+		},
+		{
+			Name:        "gif",
+			Description: "Record the browser as an animated GIF over CDP screencast (no external recorder) with an optional timed caption/annotation track for narrating a silent demo with on-screen text. action='start' begins recording; perform actions; action='caption' burns a bottom subtitle (text) at the current moment; action='annotate' draws a highlight box/arrow/text label at normalized coords (x,y,w,h as 0..1 fractions of the frame); action='stop' with an absolute 'out' path writes the GIF; action='status' reports frames/overlays. Captions and annotations show for for_ms (default 2500) starting at the moment you add them (or at_ms from recording start).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tab":         str("Tab ID."),
+					"action":      str("One of: start, stop, status, caption, annotate."),
+					"out":         str("Absolute file path to write the GIF to (required for action='stop')."),
+					"fps":         number("Frames per second to keep (default 5, max 30). start only."),
+					"max_width":   number("Max frame width in px; Chrome downscales preserving aspect (default 800). start only."),
+					"quality":     number("JPEG capture quality 1-100 (default 60). start only."),
+					"max_seconds": number("Safety auto-stop after this many seconds (default/max 120). start only."),
+					"text":        str("Caption/annotation text. Required for action='caption'."),
+					"kind":        str("Annotation kind for action='annotate': box, arrow, or text (default box)."),
+					"target":      str("For action='annotate': a ref (e.g. 'e12') or CSS/text selector to highlight — bxw senses the element's own rect and positions the box/arrow/label automatically, so you need not pass x/y/w/h."),
+					"x":           number("Annotation x as a 0..1 fraction of frame width (box/arrow tail/text top-left). Ignored when 'target' is given."),
+					"y":           number("Annotation y as a 0..1 fraction of frame height."),
+					"w":           number("Box width fraction, or arrow head x fraction."),
+					"h":           number("Box height fraction, or arrow head y fraction."),
+					"at_ms":       number("When the caption/annotation starts, in ms from recording start. Omit for 'now'."),
+					"for_ms":      number("How long it stays on screen in ms (default 2500)."),
+					"color":       str("Overlay color: a name (red, green, blue, yellow, orange) or #rrggbb."),
+					"browser":     str("Browser name."),
+				},
+				"required": []string{"tab", "action"},
+			},
+			run: func(args map[string]any) (string, error) {
+				bName, err := resolveBrowser(argString(args, "browser"))
+				if err != nil {
+					return "", err
+				}
+				tab := argString(args, "tab")
+				atMs := -1
+				if _, ok := args["at_ms"]; ok {
+					atMs = argInt(args, "at_ms")
+				}
+				switch argString(args, "action") {
+				case "start":
+					if _, err := daemon.Call(bName, "gif_start", map[string]any{
+						"tab": tab, "fps": argInt(args, "fps"), "max_width": argInt(args, "max_width"),
+						"quality": argInt(args, "quality"), "max_seconds": argInt(args, "max_seconds"),
+					}); err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("recording started on %s — perform actions (add captions/annotations as you go), then call gif with action='stop' and an 'out' path", tab), nil
+				case "caption":
+					if argString(args, "text") == "" {
+						return "", exit.New(exit.Usage, "gif action='caption' requires 'text'")
+					}
+					if _, err := daemon.Call(bName, "gif_caption", map[string]any{
+						"tab": tab, "text": argString(args, "text"), "at_ms": atMs,
+						"for_ms": argInt(args, "for_ms"), "color": argString(args, "color"),
+					}); err != nil {
+						return "", err
+					}
+					return "caption queued", nil
+				case "annotate":
+					kind := argString(args, "kind")
+					if kind == "" {
+						kind = "box"
+					}
+					if _, err := daemon.Call(bName, "gif_annotate", map[string]any{
+						"tab": tab, "kind": kind, "text": argString(args, "text"),
+						"target": argString(args, "target"),
+						"x":      argFloat(args, "x"), "y": argFloat(args, "y"),
+						"w": argFloat(args, "w"), "h": argFloat(args, "h"),
+						"at_ms": atMs, "for_ms": argInt(args, "for_ms"), "color": argString(args, "color"),
+					}); err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("%s annotation queued", kind), nil
+				case "status":
+					data, err := daemon.Call(bName, "gif_status", map[string]any{"tab": tab})
+					if err != nil {
+						return "", err
+					}
+					return string(data), nil
+				case "stop":
+					out := argString(args, "out")
+					if out == "" {
+						return "", exit.New(exit.Usage, "gif action='stop' requires an absolute 'out' path")
+					}
+					data, err := daemon.Call(bName, "gif_stop", map[string]any{"tab": tab})
+					if err != nil {
+						return "", err
+					}
+					var res struct {
+						Gif    []byte `json:"gif"`
+						Frames int    `json:"frames"`
+					}
+					if err := json.Unmarshal(data, &res); err != nil {
+						return "", exit.New(exit.Internal, "parse gif response: %v", err)
+					}
+					if err := os.WriteFile(out, res.Gif, 0o644); err != nil {
+						return "", exit.New(exit.User, "write %s: %v", out, err)
+					}
+					return fmt.Sprintf("%s (%d frames, %d bytes)", out, res.Frames, len(res.Gif)), nil
+				default:
+					return "", exit.New(exit.Usage, "gif action must be start, stop, or status")
+				}
 			},
 		},
 		{
@@ -2046,10 +2175,10 @@ func mcpTools() []mcpTool {
 					return "", err
 				}
 				data, err := daemon.Call(bName, "api_replay", map[string]any{
-					"tab":     argString(args, "tab"),
-					"req_id":  argString(args, "req_id"),
-					"body":    argString(args, "body"),
-					"raw":     argBool(args, "raw"),
+					"tab":    argString(args, "tab"),
+					"req_id": argString(args, "req_id"),
+					"body":   argString(args, "body"),
+					"raw":    argBool(args, "raw"),
 				})
 				if err != nil {
 					return "", err

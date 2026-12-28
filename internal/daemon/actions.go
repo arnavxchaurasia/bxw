@@ -151,8 +151,16 @@ func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.
 			rawDiff, changedCount := DiffSnapshots(base.Nodes, nodes)
 			r.ChangedNodes = changedCount
 			if r.Navigated || changedCount >= 5 || len(sess.refs) == 0 {
-				sess.refs = refs
-				sess.refDescs = descs
+				if r.Navigated || len(sess.refDescs) == 0 {
+					// New page or no prior refs: adopt the fresh numbering as-is.
+					sess.refs = refs
+					sess.refDescs = descs
+				} else {
+					// Same page mutated: keep existing ref numbers for nodes whose
+					// identity survived, so one interaction doesn't orphan every
+					// other ref the agent still holds (see reconcileRefsByIdentity).
+					sess.refs, sess.refDescs = reconcileRefsByIdentity(sess.refDescs, refs, descs)
+				}
 				if cur := sess.loaderID(actx); cur != "" {
 					sess.refLoader = cur
 				}
@@ -925,9 +933,56 @@ const resolveElementJS = `((s) => {
 		const r = e.getBoundingClientRect();
 		return r.width > 0 && r.height > 0;
 	};
+	// activePopup finds the topmost floating popup/menu currently open (ARIA
+	// listbox/menu/dialog, or any absolutely/fixed-positioned, elevated,
+	// visible overlay). Cascading editors like Bubble's open a menu "right next
+	// to" the field; scoping matches to it stops a click from landing on an
+	// identical label elsewhere on the page (e.g. an already-filled "Result of
+	// step 1" higher up) instead of the freshly opened option.
+	const isPopupLike = (e, st) => {
+		const role = (e.getAttribute("role") || "").toLowerCase();
+		if (role === "listbox" || role === "menu" || role === "dialog") return true;
+		if (st.position !== "absolute" && st.position !== "fixed") return false;
+		const z = parseInt(st.zIndex, 10);
+		return Number.isFinite(z) && z >= 100;
+	};
+	const activePopup = () => {
+		let best = null, bestZ = -1;
+		for (const d of allDocs()) {
+			let els;
+			try {
+				els = d.querySelectorAll('[role="listbox"],[role="menu"],[role="dialog"],[aria-modal="true"],[class*="popup" i],[class*="dropdown" i],[class*="flyout" i],[class*="overlay" i]');
+			} catch (_) { continue; }
+			for (const e of els) {
+				if (!isVis(e)) continue;
+				const win = (e.ownerDocument && e.ownerDocument.defaultView) || window;
+				const st = win.getComputedStyle(e);
+				if (!isPopupLike(e, st)) continue;
+				let z = parseInt(st.zIndex, 10);
+				if (!Number.isFinite(z)) z = 0;
+				// Highest z wins; ties break to later DOM order (painted on top).
+				if (z >= bestZ) { bestZ = z; best = e; }
+			}
+		}
+		return best;
+	};
 	const pickBest = (list) => {
-		const arr = Array.from(list || []);
+		const arr = Array.from(list || []).filter(e => e && e.isConnected);
 		if (!arr.length) return null;
+		// Prefer a candidate inside the active floating popup, even if it is
+		// currently scrolled OUT of the popup's view — revealInContainer scrolls
+		// to it before the click. Without this, a menu that opened already
+		// scrolled past the wanted option would fall back to an identical label
+		// outside the popup (e.g. an already-filled field higher up).
+		const pop = activePopup();
+		if (pop) {
+			const inPop = arr.filter(e => pop.contains(e));
+			if (inPop.length) {
+				const inPopVis = inPop.filter(isVis);
+				const chosen = inPopVis.length ? inPopVis : inPop;
+				return chosen[chosen.length - 1];
+			}
+		}
 		const vis = arr.filter(isVis);
 		if (vis.length) {
 			const inModal = vis.filter(e => e.closest('[role="dialog"],[aria-modal="true"],dialog[open]'));
@@ -936,9 +991,14 @@ const resolveElementJS = `((s) => {
 		return arr[0];
 	};
 	const norm = (t) => (t || "").replace(/\s+/g, " ").trim().toLowerCase();
+	// innermost drops any candidate that contains another candidate: when a
+	// wrapper and the real clickable leaf both carry the text, the wrapper's
+	// centre is often empty space, so the smallest matching element is the right
+	// target (same rule Playwright's text engine uses).
+	const innermost = (list) => list.filter(e => !list.some(o => o !== e && e.contains(o)));
 	if (s.startsWith("text=")) {
 		const needle = norm(s.slice(5).replace(/^["']|["']$/g, ""));
-		const cands = queryAll('button,a,[role="button"],input[type="submit"],input[type="button"],[role="menuitem"],[role="tab"],label,span,div');
+		const cands = queryAll('button,a,[role="button"],input[type="submit"],input[type="button"],[role="menuitem"],[role="tab"],[role="option"],label,span,div');
 		const exact = [], sub = [];
 		for (const e of cands) {
 			const txt = norm(e.innerText || e.value || e.getAttribute("aria-label"));
@@ -946,7 +1006,7 @@ const resolveElementJS = `((s) => {
 			if (txt === needle) exact.push(e);
 			else if (txt.includes(needle)) sub.push(e);
 		}
-		return pickBest(exact.length ? exact : sub);
+		return pickBest(exact.length ? innermost(exact) : innermost(sub));
 	}
 	const m = s.match(/^(.*):has-text\((["'])(.*?)\2\)\s*$/);
 	if (m) {
@@ -956,7 +1016,7 @@ const resolveElementJS = `((s) => {
 			const txt = norm(e.innerText || e.value || e.getAttribute("aria-label"));
 			return txt.includes(needle);
 		});
-		return pickBest(list);
+		return pickBest(innermost(list));
 	}
 	return pickBest(queryAll(s));
 })`
@@ -1034,7 +1094,18 @@ func center(ctx context.Context, sess *tabSession, el string, timeout time.Durat
 	script := fmt.Sprintf(`(() => {
 		const el = %s;
 		if (!el) return null;
-		el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+		const vr = el.getBoundingClientRect();
+		const vh = window.innerHeight || document.documentElement.clientHeight;
+		const vw = window.innerWidth || document.documentElement.clientWidth;
+		const fullyVisible = vr.width > 0 && vr.height > 0 &&
+			vr.top >= 0 && vr.left >= 0 && vr.bottom <= vh && vr.right <= vw;
+		// Scrolling an already-visible element can shift layout or dismiss
+		// hover-activated React popovers (e.g. Bubble's expression editor). Only
+		// scroll when the target is actually off-screen, and use 'nearest' so the
+		// page moves as little as possible instead of recentering on every click.
+		if (!fullyVisible) {
+			el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+		}
 		const r = el.getBoundingClientRect();
 		let x = r.x + r.width / 2;
 		let y = r.y + r.height / 2;
@@ -1079,6 +1150,142 @@ func moveMouse(ctx context.Context, sess *tabSession, el string, timeout time.Du
 		Y:    y,
 	})
 	if err != nil {
+		return 0, 0, err
+	}
+	return x, y, nil
+}
+
+// Pointer timing: hover-activated React widgets (menus, Bubble's expression
+// editor, virtualized dropdowns) need the hover/active state to commit before
+// the press, plus a brief hold between press and release. Without them a
+// synthetic click lands before the handler is wired and the popover never opens.
+const (
+	hoverSettleDelay = 90 * time.Millisecond
+	clickHoldDelay   = 24 * time.Millisecond
+)
+
+// sleepCtx sleeps for d or until ctx is cancelled, whichever comes first.
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// revealInContainer brings el into view by scrolling ONLY its nearest scrollable
+// ancestor — the popup/list's own scroller — via that container's scrollTop, and
+// never the outer page. This matters because a CDP synthetic wheel event scrolls
+// the document, not the element under the cursor (verified: a wheel aimed at a
+// popup moves window.scrollY, leaving the popup's scrollTop at 0), which shifts
+// the whole panel and dismisses popovers that close on outer-panel scroll.
+// Writing the container's scrollTop directly moves only that container, revealing
+// the option inside its menu without touching the page. Best-effort: if el is
+// already visible, or has no scrollable sub-container, it does nothing and leaves
+// any page-level scroll to center().
+func revealInContainer(ctx context.Context, sess *tabSession, el string, timeout time.Duration) {
+	sel, err := sess.selector(ctx, el)
+	if err != nil {
+		return
+	}
+	q, _ := json.Marshal(sel)
+	js := fmt.Sprintf(`(() => {
+		const el = %s;
+		if (!el) return false;
+		// Find the nearest scrollable ancestor (the popup/list's own scroller).
+		let p = el.parentElement, sc = null;
+		while (p && p !== document.body && p !== document.documentElement) {
+			const s = getComputedStyle(p);
+			if (/(auto|scroll|overlay)/.test(s.overflowY) && p.scrollHeight > p.clientHeight + 1) { sc = p; break; }
+			p = p.parentElement;
+		}
+		if (!sc) return false; // no inner scroller; leave any page scroll to center()
+		// Scroll ONLY sc when el is outside its visible band — above OR below. A
+		// menu can open already scrolled past the wanted option (it sits above the
+		// band) or with the option below the fold; both are brought in by adjusting
+		// sc.scrollTop alone, so the outer page never moves.
+		const er = el.getBoundingClientRect();
+		const cr = sc.getBoundingClientRect();
+		if (er.top < cr.top || er.bottom > cr.bottom) {
+			sc.scrollTop += (er.top + er.height / 2) - (cr.top + cr.height / 2);
+		}
+		return true;
+	})()`, resolveElExpr(q))
+	_ = sess.eval(ctx, js, nil)
+}
+
+// waitResolve is a bounded auto-wait: it polls until the target resolves to a
+// laid-out element, or the timeout elapses. Menus and their options frequently
+// render a beat after the action that opened them (e.g. the second-operand
+// dropdown that appears after an operator is chosen), so a click issued
+// immediately would otherwise miss. The probe does not scroll — revealing is
+// stage 2's job — and on timeout it simply returns, leaving center() to produce
+// the normal "no visible element" error. Already-present targets return at once,
+// so present elements are not slowed.
+func waitResolve(ctx context.Context, sess *tabSession, el string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if sel, err := sess.selector(ctx, el); err == nil {
+			q, _ := json.Marshal(sel)
+			var ok bool
+			probe := fmt.Sprintf(`(() => { const el = %s; if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`, resolveElExpr(q))
+			if e := sess.eval(ctx, probe, &ok); e == nil && ok {
+				return
+			}
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return
+		}
+		sleepCtx(ctx, 100*time.Millisecond)
+	}
+}
+
+// pointerClickAt runs the human-like click sequence at a fixed viewport point:
+// a hover dwell so hover-activated handlers commit, a press, a brief hold, then
+// a release. clickCount is 1 for a single click; pass 2 to add the second click
+// of a double-click at the same point.
+func pointerClickAt(ctx context.Context, sess *tabSession, x, y float64, clickCount int64) error {
+	sleepCtx(ctx, hoverSettleDelay)
+	if _, err := cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+		Type:       input.DispatchMouseEventTypeMousePressed,
+		Button:     input.MouseButtonLeft,
+		Buttons:    1,
+		ClickCount: clickCount,
+		X:          x,
+		Y:          y,
+	}); err != nil {
+		return err
+	}
+	sleepCtx(ctx, clickHoldDelay)
+	_, err := cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+		Type:       input.DispatchMouseEventTypeMouseReleased,
+		Button:     input.MouseButtonLeft,
+		Buttons:    0,
+		ClickCount: clickCount,
+		X:          x,
+		Y:          y,
+	})
+	return err
+}
+
+// pointerClick is the single context-aware click primitive that every
+// click/select path routes through, so popup and virtualized behaviour is
+// handled once instead of per widget. It senses the target's scroll context —
+// scrolling only the element's own container via synthetic wheel, never the
+// outer panel, and not at all when the target is already visible — settles on
+// the final coordinates, then runs the hover-dwell click sequence. Popup-scoped
+// target resolution happens upstream in resolveElementJS, so cascading-menu
+// options are matched and clicked here without any widget-specific code. Returns
+// the click coordinates for callers that want to pulse a spotlight.
+func pointerClick(ctx context.Context, sess *tabSession, el string, timeout time.Duration) (float64, float64, error) {
+	waitResolve(ctx, sess, el, timeout)
+	revealInContainer(ctx, sess, el, timeout)
+	x, y, err := moveMouse(ctx, sess, el, timeout)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := pointerClickAt(ctx, sess, x, y, 1); err != nil {
 		return 0, 0, err
 	}
 	return x, y, nil
@@ -1457,6 +1664,11 @@ func (d *Daemon) click(tabID, el string, double, wait bool, timeout time.Duratio
 				return err
 			}
 		}
+		// Context-aware click: wait for the target to render, scroll only its own
+		// container, settle, dwell for hover-activated handlers, then press/release.
+		// Shared with the select/toggle paths so every click behaves the same.
+		waitResolve(ctx, sess, el, timeout)
+		revealInContainer(ctx, sess, el, timeout)
 		x, y, err := moveMouse(ctx, sess, el, timeout)
 		if err != nil {
 			return err
@@ -1468,50 +1680,14 @@ func (d *Daemon) click(tabID, el string, double, wait bool, timeout time.Duratio
 			PulseElementSpotlight(ctx, sess.conn, x, y)
 		}
 
-		// Mouse press
-		_, err = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMousePressed,
-			Button:     input.MouseButtonLeft,
-			Buttons:    1,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
-		if err != nil {
-			return err
-		}
-
-		// Mouse release
-		_, err = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMouseReleased,
-			Button:     input.MouseButtonLeft,
-			Buttons:    0,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
-		if err != nil {
+		if err := pointerClickAt(ctx, sess, x, y, 1); err != nil {
 			return err
 		}
 
 		if double {
-			// Second click
-			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-				Type:       input.DispatchMouseEventTypeMousePressed,
-				Button:     input.MouseButtonLeft,
-				Buttons:    1,
-				ClickCount: 2,
-				X:          x,
-				Y:          y,
-			})
-			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-				Type:       input.DispatchMouseEventTypeMouseReleased,
-				Button:     input.MouseButtonLeft,
-				Buttons:    0,
-				ClickCount: 2,
-				X:          x,
-				Y:          y,
-			})
+			if err := pointerClickAt(ctx, sess, x, y, 2); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -1693,25 +1869,10 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 		if on == want {
 			return nil
 		}
-		// Click to toggle, then verify; fall back to associated <label> or el.click()
-		if x, y, err := center(ctx, sess, el, timeout); err == nil {
-			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-				Type:       input.DispatchMouseEventTypeMousePressed,
-				Button:     input.MouseButtonLeft,
-				Buttons:    1,
-				ClickCount: 1,
-				X:          x,
-				Y:          y,
-			})
-			_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-				Type:       input.DispatchMouseEventTypeMouseReleased,
-				Button:     input.MouseButtonLeft,
-				Buttons:    0,
-				ClickCount: 1,
-				X:          x,
-				Y:          y,
-			})
-		}
+		// Click to toggle, then verify; fall back to associated <label> or el.click().
+		// Routes through the shared context-aware primitive (wheel-scroll container,
+		// hover dwell, press/hold/release) like every other click path.
+		_, _, _ = pointerClick(ctx, sess, el, timeout)
 		var after bool
 		_ = sess.eval(ctx, fmt.Sprintf(checkedJS, elExpr), &after)
 		if after != want {
@@ -1809,27 +1970,10 @@ func fillOne(ctx context.Context, sess *tabSession, el, value string, timeout ti
 
 	var focused bool
 	if err := sess.eval(ctx, focusScript, &focused); err != nil || !focused {
-		// Fallback to clicking it first
-		x, y, err := center(ctx, sess, el, timeout)
-		if err != nil {
+		// Fallback to clicking it first, via the shared context-aware primitive.
+		if _, _, err := pointerClick(ctx, sess, el, timeout); err != nil {
 			return err
 		}
-		_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMousePressed,
-			Button:     input.MouseButtonLeft,
-			Buttons:    1,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
-		_, _ = cdp.Call(ctx, sess.conn, input.DispatchMouseEvent, input.DispatchMouseEventParams{
-			Type:       input.DispatchMouseEventTypeMouseReleased,
-			Button:     input.MouseButtonLeft,
-			Buttons:    0,
-			ClickCount: 1,
-			X:          x,
-			Y:          y,
-		})
 		_ = sess.eval(ctx, focusScript, nil)
 	}
 
@@ -2216,7 +2360,10 @@ func (d *Daemon) extract(tabID, ref, mode string, limit int, timeout time.Durati
 		return ExtractResult{}, err
 	}
 	if mode == "" {
-		mode = "table"
+		// An omitted mode used to default to "table", which silently returns no
+		// rows on the div/card layouts most job sites use (they have no <table>).
+		// "auto" picks table when one exists, else falls back to cards.
+		mode = "auto"
 	}
 	if limit <= 0 {
 		limit = 50
@@ -2243,6 +2390,9 @@ func (d *Daemon) extract(tabID, ref, mode string, limit int, timeout time.Durati
 	script := fmt.Sprintf(`((scope, mode, limit) => {
 		const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
 		const rows = [];
+		if (mode === "auto") {
+			mode = (scope.tagName === "TABLE" || scope.querySelector("table")) ? "table" : "cards";
+		}
 		if (mode === "table") {
 			const tbl = scope.tagName === "TABLE" ? scope : scope.querySelector("table");
 			if (!tbl) return rows;

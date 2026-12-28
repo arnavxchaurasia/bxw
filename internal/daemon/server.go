@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -209,6 +211,20 @@ func (d *Daemon) accept(ln net.Listener) {
 
 func (d *Daemon) handle(conn net.Conn) {
 	defer conn.Close()
+	// Recover from any panic in request dispatch so one bad request returns an
+	// error to that caller instead of crashing the whole daemon. Without this a
+	// panic in a goroutine kills the process, resetting every other in-flight
+	// connection (Windows AF_UNIX surfaces that as "wsarecv: forcibly closed")
+	// and leaving a stale socket that makes later calls fail with EOF.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("recovered panic in op handler: %v\n%s", r, debug.Stack())
+			_ = json.NewEncoder(conn).Encode(Response{
+				Error: fmt.Sprintf("internal error: %v", r),
+				Code:  int(exit.Internal),
+			})
+		}
+	}()
 	var req Request
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
 		_ = json.NewEncoder(conn).Encode(Response{Error: "malformed request", Code: int(exit.Usage)})
@@ -935,6 +951,70 @@ func (d *Daemon) dispatch(req Request) Response {
 		data, _ := json.Marshal(pngBytes)
 		return Response{Data: data}
 
+	case "gif_start":
+		tab, _ := req.Args["tab"].(string)
+		argInt := func(k string) int {
+			if v, ok := req.Args[k].(float64); ok {
+				return int(v)
+			}
+			if v, ok := req.Args[k].(int); ok {
+				return v
+			}
+			return 0
+		}
+		if err := d.startGIF(tab, argInt("fps"), argInt("max_width"), argInt("quality"), argInt("max_seconds")); err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(map[string]any{"recording": true})
+		return Response{Data: data}
+
+	case "gif_status":
+		tab, _ := req.Args["tab"].(string)
+		rec, frames, overlays, elapsed := d.gifStatus(tab)
+		data, _ := json.Marshal(map[string]any{"recording": rec, "frames": frames, "overlays": overlays, "elapsed_ms": elapsed.Milliseconds()})
+		return Response{Data: data}
+
+	case "gif_caption":
+		tab, _ := req.Args["tab"].(string)
+		text, _ := req.Args["text"].(string)
+		at := gifArgInt(req.Args, "at_ms", -1)
+		forMs := gifArgInt(req.Args, "for_ms", 0)
+		colStr, _ := req.Args["color"].(string)
+		col := parseOverlayColor(colStr, color.RGBA{0, 0, 0, 255})
+		if err := d.addCaption(tab, text, at, forMs, col); err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(map[string]any{"ok": true})
+		return Response{Data: data}
+
+	case "gif_annotate":
+		tab, _ := req.Args["tab"].(string)
+		kind, _ := req.Args["kind"].(string)
+		text, _ := req.Args["text"].(string)
+		target, _ := req.Args["target"].(string)
+		fx, _ := req.Args["x"].(float64)
+		fy, _ := req.Args["y"].(float64)
+		fw, _ := req.Args["w"].(float64)
+		fh, _ := req.Args["h"].(float64)
+		at := gifArgInt(req.Args, "at_ms", -1)
+		forMs := gifArgInt(req.Args, "for_ms", 0)
+		colStr, _ := req.Args["color"].(string)
+		col := parseOverlayColor(colStr, color.RGBA{220, 38, 38, 255})
+		if err := d.addAnnotation(tab, kind, text, target, fx, fy, fw, fh, at, forMs, col); err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(map[string]any{"ok": true})
+		return Response{Data: data}
+
+	case "gif_stop":
+		tab, _ := req.Args["tab"].(string)
+		gifBytes, frames, err := d.stopGIF(tab)
+		if err != nil {
+			return errorResponse(err)
+		}
+		data, _ := json.Marshal(map[string]any{"gif": gifBytes, "frames": frames})
+		return Response{Data: data}
+
 	case "dialog":
 		tab, _ := req.Args["tab"].(string)
 		action, _ := req.Args["action"].(string)
@@ -1297,8 +1377,14 @@ func (d *Daemon) maybeRedact(req Request, resp Response) Response {
 	}
 
 	switch req.Op {
-	case "snapshot", "read", "query", "console", "network", "storage", "eval", "cdp":
-		// Outbound data from these ops is subject to secret/PII redaction
+	case "snapshot", "read", "query", "console", "network", "storage", "cdp":
+		// Outbound data from these ops is subject to secret/PII redaction.
+		// "eval" is intentionally excluded: it returns the result of JS the
+		// operator explicitly authored (like "extract", already excluded), and
+		// the generic high-entropy pass was corrupting legitimate structured
+		// output (long IDs, URL slugs) with [REDACTED] mid-string. Known-format
+		// secrets a page could leak are still caught when surfaced via the
+		// redacted ops above.
 	default:
 		return resp
 	}
@@ -1478,6 +1564,17 @@ func errorResponse(err error) Response {
 		return Response{Error: e.Msg, Code: int(e.Class)}
 	}
 	return Response{Error: fmt.Sprint(err), Code: int(exit.Upstream)}
+}
+
+// gifArgInt reads an int arg (JSON numbers arrive as float64), returning def if absent.
+func gifArgInt(args map[string]any, key string, def int) int {
+	switch v := args[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	}
+	return def
 }
 
 func errorsAs(err error, target any) bool {
