@@ -37,17 +37,17 @@ type TabSummary struct {
 
 // PromptResult represents a live progress update or final outcome from OnPrompt.
 type PromptResult struct {
-	Kind       string       `json:"kind"` // "working", "done", "cached", "needs_context", "guardrail", "error"
-	Title      string       `json:"title"`
-	Detail     string       `json:"detail"`
-	ActiveTab  string       `json:"active_tab,omitempty"`
-	ActiveURL  string       `json:"active_url,omitempty"`
-	ToolEvent  string       `json:"tool_event,omitempty"`
+	Kind           string       `json:"kind"` // "working", "done", "cached", "needs_context", "guardrail", "error"
+	Title          string       `json:"title"`
+	Detail         string       `json:"detail"`
+	ActiveTab      string       `json:"active_tab,omitempty"`
+	ActiveURL      string       `json:"active_url,omitempty"`
+	ToolEvent      string       `json:"tool_event,omitempty"`
 	Origin         string       `json:"origin,omitempty"`
 	BlockedCap     string       `json:"blocked_cap,omitempty"`
 	BrowserVisible *bool        `json:"browser_visible,omitempty"`
 	Steps          []StepItem   `json:"steps,omitempty"`
-	Tabs       []TabSummary `json:"tabs,omitempty"`
+	Tabs           []TabSummary `json:"tabs,omitempty"`
 }
 
 // OverlayPrompt configures the non-blocking desktop overlay asking the user

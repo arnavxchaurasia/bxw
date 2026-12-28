@@ -50,12 +50,12 @@ type DevRouteAudit struct {
 
 // DevSweepReport summarizes an automated multi-route audit across a local/dev app.
 type DevSweepReport struct {
-	BaseURL         string          `json:"base_url"`
-	Mobile          bool            `json:"mobile"`
-	RoutesAudited   int             `json:"routes_audited"`
-	OverflowRoutes  int             `json:"overflow_routes"`
-	ErrorRoutes     int             `json:"error_routes"`
-	Results         []DevRouteAudit `json:"results"`
+	BaseURL        string          `json:"base_url"`
+	Mobile         bool            `json:"mobile"`
+	RoutesAudited  int             `json:"routes_audited"`
+	OverflowRoutes int             `json:"overflow_routes"`
+	ErrorRoutes    int             `json:"error_routes"`
+	Results        []DevRouteAudit `json:"results"`
 }
 
 const devLayoutJS = `(() => {

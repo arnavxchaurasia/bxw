@@ -1707,7 +1707,7 @@ func mcpTools() []mcpTool {
 				"properties": map[string]any{
 					"tab":     str("Tab ID (optional if 1 tab is open)."),
 					"ref":     str("Optional CSS selector or ref to scope extraction."),
-					"mode":    str("Extraction mode: 'table', 'links', or 'cards' (default: 'table')."),
+					"mode":    str("Extraction mode: 'table', 'links', or 'cards'. Omit for auto (table if the page has a <table>, else cards)."),
 					"limit":   map[string]any{"type": "integer", "description": "Maximum rows to extract (default: 50)."},
 					"browser": str("Browser name (default: active/first)."),
 				},

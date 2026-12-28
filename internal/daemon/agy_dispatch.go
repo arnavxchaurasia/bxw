@@ -657,9 +657,9 @@ func (d *Daemon) buildOverlayPrompt(profileDir, title, subtitle string, urgent b
 			prof, _ := perms.ObserveSite(tabURL)
 			return perms.FormatSiteBadge(prof)
 		},
-		Title:      title,
-		Subtitle:   subtitle,
-		Urgent:     urgent,
+		Title:    title,
+		Subtitle: subtitle,
+		Urgent:   urgent,
 		OnPrompt: func(prompt string, onProgress func(osport.PromptResult)) osport.PromptResult {
 			d.setAllTabsWorkingVisual(true, "working")
 			res := dispatchPromptToAGY(prompt, onProgress)
