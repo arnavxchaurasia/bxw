@@ -3,8 +3,6 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -52,72 +50,6 @@ func findRefByDescriptor(nodes []SnapNode, want RefDescriptor) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// refNum parses the integer N from an "eN" ref, or returns 0.
-func refNum(ref string) int {
-	if len(ref) < 2 || ref[0] != 'e' {
-		return 0
-	}
-	n, err := strconv.Atoi(ref[1:])
-	if err != nil {
-		return 0
-	}
-	return n
-}
-
-// reconcileRefsByIdentity preserves existing e-ref numbers across a post-action
-// recapture of the same page. A node whose stable Identity still exists keeps
-// its old eN (only its backend node id is refreshed); nodes that vanished are
-// dropped; genuinely new nodes get fresh numbers past the highest existing one
-// so they never collide with a reused ref.
-//
-// This stops one interaction on a dynamic page (toggling a checkbox, opening an
-// apply modal) from orphaning every other ref — previously the whole map was
-// rebuilt with e1.. renumbered by traversal order, so a sibling ref the agent
-// still held ("e32") was dropped and rejected as "not in this tab's latest
-// snapshot", forcing a full re-snapshot between every single interaction.
-func reconcileRefsByIdentity(
-	oldDescs map[string]RefDescriptor,
-	newRefs map[string]cdp.BackendNodeID,
-	newDescs map[string]RefDescriptor,
-) (map[string]cdp.BackendNodeID, map[string]RefDescriptor) {
-	oldByIdentity := make(map[string]string, len(oldDescs))
-	maxNum := 0
-	for ref, d := range oldDescs {
-		if n := refNum(ref); n > maxNum {
-			maxNum = n
-		}
-		if d.Identity != "" {
-			oldByIdentity[d.Identity] = ref
-		}
-	}
-
-	outRefs := make(map[string]cdp.BackendNodeID, len(newRefs))
-	outDescs := make(map[string]RefDescriptor, len(newDescs))
-	usedOld := make(map[string]bool)
-	var fresh []string // new refs with no identity match, numbered after reuse
-
-	for ref, d := range newDescs {
-		if d.Identity != "" {
-			if old, ok := oldByIdentity[d.Identity]; ok && !usedOld[old] {
-				usedOld[old] = true
-				outRefs[old] = newRefs[ref]
-				outDescs[old] = d
-				continue
-			}
-		}
-		fresh = append(fresh, ref)
-	}
-
-	sort.Strings(fresh) // deterministic numbering for genuinely new nodes
-	for _, ref := range fresh {
-		maxNum++
-		nref := fmt.Sprintf("e%d", maxNum)
-		outRefs[nref] = newRefs[ref]
-		outDescs[nref] = newDescs[ref]
-	}
-	return outRefs, outDescs
 }
 
 // Snapshot is the formatted accessibility snapshot of a tab.

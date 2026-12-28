@@ -150,21 +150,22 @@ func (d *Daemon) actOn(tabID string, timeout time.Duration, fn func(ctx context.
 		if err == nil {
 			rawDiff, changedCount := DiffSnapshots(base.Nodes, nodes)
 			r.ChangedNodes = changedCount
-			if r.Navigated || changedCount >= 5 || len(sess.refs) == 0 {
-				if r.Navigated || len(sess.refDescs) == 0 {
-					// New page or no prior refs: adopt the fresh numbering as-is.
-					sess.refs = refs
-					sess.refDescs = descs
-				} else {
-					// Same page mutated: keep existing ref numbers for nodes whose
-					// identity survived, so one interaction doesn't orphan every
-					// other ref the agent still holds (see reconcileRefsByIdentity).
-					sess.refs, sess.refDescs = reconcileRefsByIdentity(sess.refDescs, refs, descs)
-				}
+			if r.Navigated || len(sess.refDescs) == 0 {
+				// New page or first capture: adopt the freshly built refs.
+				sess.refs = refs
+				sess.refDescs = descs
 				if cur := sess.loaderID(actx); cur != "" {
 					sess.refLoader = cur
 				}
 			}
+			// Same-page mutation: deliberately DO NOT replace sess.refs/refDescs.
+			// A sibling interaction (toggling a checkbox, opening a modal) must not
+			// renumber or drop refs the agent still holds — the earlier attempt to
+			// rebuild/reconcile them orphaned every ref because the recapture path
+			// and the baseline snapshot use different Identity schemes. Stale refs
+			// now fail cleanly at use via backend-id resolution, and new elements
+			// surface on the next explicit snapshot. This recapture only feeds the
+			// diff below.
 			if rawDiff != "" && rawDiff != "unchanged\n" {
 				if uri, _, err := cache.Put([]byte(rawDiff), ".txt"); err == nil {
 					r.DiffBlob = uri
@@ -1225,14 +1226,26 @@ func revealInContainer(ctx context.Context, sess *tabSession, el string, timeout
 // so present elements are not slowed.
 func waitResolve(ctx context.Context, sess *tabSession, el string, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
+	// A ref (eN) that no longer resolves will not come back by waiting, and each
+	// failed selector() runs a full GetFullAXTree — so polling a removed ref for
+	// the whole timeout burns ~10s hammering the AX tree before the click fails
+	// anyway. Cap how long we keep polling a ref that has NEVER resolved; the cap
+	// is lifted the moment it resolves once (so a ref that is merely re-rendering
+	// or not yet laid out keeps the full budget), and CSS/text selectors — which
+	// legitimately wait for async content — are never capped.
+	isRef := refPattern.MatchString(el)
+	refGrace := time.Now().Add(1500 * time.Millisecond)
 	for {
 		if sel, err := sess.selector(ctx, el); err == nil {
+			refGrace = deadline // resolved at least once: no longer a dead ref
 			q, _ := json.Marshal(sel)
 			var ok bool
 			probe := fmt.Sprintf(`(() => { const el = %s; if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`, resolveElExpr(q))
 			if e := sess.eval(ctx, probe, &ok); e == nil && ok {
 				return
 			}
+		} else if isRef && time.Now().After(refGrace) {
+			return
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {
 			return

@@ -3526,10 +3526,15 @@ func runMonitor(args []string) error {
 
 func runExtract(args []string) error {
 	if len(args) < 1 {
-		return exit.New(exit.Usage, "usage: bxw extract <tab> [--ref <r>] [--mode table|links|cards] [--limit N] [-o out.csv]")
+		return exit.New(exit.Usage, "usage: bxw extract <tab> [--ref <r>] [--as table|links|cards] [--limit N] [-o out.csv]")
 	}
 	tabID := args[0]
-	mode := "table"
+	// Default "auto": the daemon picks table or cards from the DOM, so a bare
+	// `bxw extract <tab>` works on card/div layouts instead of returning an empty
+	// table. Mode is selected with --as (not --mode): the global --mode flag is the
+	// operating mode and is stripped before this handler runs, so it would shadow
+	// an extract --mode. --mode is still accepted here for anyone who reaches it.
+	mode := "auto"
 	ref := ""
 	limit := 50
 	outFile := ""
@@ -3540,7 +3545,7 @@ func runExtract(args []string) error {
 				i++
 				ref = args[i]
 			}
-		case "--mode":
+		case "--as", "--mode":
 			if i+1 < len(args) {
 				i++
 				mode = args[i]
